@@ -1,0 +1,30 @@
+* text=auto
+
+# Binary/office/EDA/CAD/images — never normalize line endings
+*.pdf binary
+*.pptx binary
+*.xlsx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.jar binary
+*.zip binary
+*.step binary
+*.SLDPRT binary
+*.SLDASM binary
+*.eprj3 binary
+*.epcb2 binary
+*.esch2 binary
+*.epan2 binary
+*.bin binary
+*.rgb565 binary
+
+# Cross-platform line endings
+gradlew text eol=lf
+gradlew.bat text eol=crlf
+*.bat text eol=crlf
+*.sh text eol=lf
+*.ps1 text eol=crlf

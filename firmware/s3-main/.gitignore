@@ -1,0 +1,7 @@
+# 本地配置（含 WiFi 密码 / 电脑 IP），不要提交到仓库
+config.h
+
+# Arduino 构建产物
+build/
+*.bin
+*.elf

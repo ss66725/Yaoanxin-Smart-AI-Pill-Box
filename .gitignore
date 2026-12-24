@@ -1,0 +1,69 @@
+# ---- Secrets / local configuration ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+gateway/config.h
+firmware/s3-main/medbox_s3/config.h
+firmware/s3-face/main/dev_config.h
+
+# ---- Runtime data (SQLite, audio, uploads, backups, logs) ----
+gateway/data/*
+!gateway/data/.gitkeep
+gateway/.backups/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# ---- Python ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# ---- Flutter / Android ----
+app/.dart_tool/
+app/.flutter-plugins-dependencies
+app/build/
+app/android/.gradle/
+app/android/local.properties
+app/android/**/build/
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+app/*.iml
+app/android/*.iml
+*.apk
+*.aab
+*.jks
+
+# ---- Embedded builds ----
+firmware/s3-face/build/
+firmware/s3-face/managed_components/
+firmware/s3-face/sdkconfig
+firmware/s3-face/sdkconfig.old
+firmware/s3-face/dependencies.lock.bak
+firmware/s3-face/tools/.venv/
+firmware/**/*.bin
+firmware/**/*.elf
+firmware/**/*.map
+**/serial-*.log
+
+# ---- Test's local temp dir / OS / editor ----
+.tmp/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+*.swp

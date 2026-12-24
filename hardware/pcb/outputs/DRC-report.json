@@ -1,0 +1,62 @@
+{
+  "project": "ESP32-S3-CAM-Expansion",
+  "title": "ESP32-S3-CAM 语音交互扩展板 V1.0",
+  "generated": "2026-12-23",
+  "tool": "嘉立创EDA专业版 V4.1.105（bridge 4.1.105.0339a6cd）",
+  "pcb": {
+    "state": "passed",
+    "errors": 0,
+    "warnings": 0,
+    "violations": 0,
+    "note": "EDA PCB DRC checkDetailed 返回 passed, totalCount 0。"
+  },
+  "schematic": {
+    "state": "warning",
+    "errors": 0,
+    "warnings": [
+      {
+        "rule": "ATTRMATCHCODE",
+        "count": 12,
+        "objects": [
+          "J1($1I2)",
+          "J2($1I3)",
+          "J3($1I4)",
+          "J4($1I5)",
+          "J5($1I6)",
+          "J6($1I7)",
+          "J7($1I8)",
+          "J8($1I9)",
+          "J9($1I10)",
+          "C1($1I18)",
+          "C2($1I19)",
+          "C4($1I22)"
+        ],
+        "note": "库属性（Manufacturer/Supplier 等）与系统库不完全一致；BOM 已带 LCSC 编号。"
+      },
+      {
+        "rule": "CHECKFLOATPIN",
+        "count": 23,
+        "note": "未使用引脚悬空；摄像头、PSRAM、USB、UART0、RGB、EN 等有意不接。"
+      }
+    ]
+  },
+  "board": {
+    "size_mm": [
+      100,
+      75
+    ],
+    "copper_layers": 2,
+    "components": 21,
+    "pads": 98,
+    "vias": 16,
+    "npth_holes": 4,
+    "copper_pour_regions": 1,
+    "nets": 22,
+    "unrouted_nets": 0
+  },
+  "notes": [
+    "PCB DRC 为 0 error / 0 warning；嘉立创EDA check(true,false,false) 返回 true。",
+    "原理图无 error；ATTRMATCHCODE 为库属性匹配提醒（J1–J9、C1、C2、C4），CHECKFLOATPIN 为未用引脚悬空提醒（摄像头/PSRAM/USB/UART0/EN 等），属预期。",
+    "未做电气规则以外的安规、热设计、射频与结构仿真；机械尺寸按公开资料推算，需实物复核。"
+  ]
+}

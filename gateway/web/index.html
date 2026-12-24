@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#12213a">
+  <title>AI 智能药盒</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">+</span>
+        <div>
+          <h1>AI 智能药盒</h1>
+          <p id="subtitle">家庭用药安全助手</p>
+        </div>
+      </div>
+      <div class="conn" title="网关连接状态">
+        <span id="connDot" class="dot"></span>
+        <span id="connText">连接中</span>
+      </div>
+    </header>
+
+    <main>
+      <div class="user-bar" id="userBar">
+        <label class="user-bar-label" for="userSelect">当前用药人</label>
+        <select id="userSelect" aria-label="当前用药人"></select>
+        <button id="userManageBtn" class="text-btn" type="button">管理用药人</button>
+      </div>
+
+      <section id="tab-home" class="tab-panel active" aria-label="首页">
+        <section id="dueBanner" class="due-banner" aria-label="到点用药提醒" aria-live="polite" hidden>
+          <div class="due-banner-head">
+            <span class="due-kicker">⏰ 到点提醒</span>
+            <span id="dueCount" class="due-count"></span>
+          </div>
+          <div id="dueList" class="due-list"></div>
+          <div id="duePlayer" class="due-player" hidden>
+            <p id="dueNow" class="due-now"></p>
+            <audio id="dueAudio" controls preload="none"></audio>
+          </div>
+        </section>
+
+        <div id="nextCard" class="hero">
+          <div class="hero-top">
+            <span class="eyebrow light">下一次用药</span>
+            <button class="hero-refresh" id="homeRefresh" type="button">刷新</button>
+          </div>
+          <div id="nextContent" class="hero-body">
+            <p class="loading-text">正在读取用药计划…</p>
+          </div>
+        </div>
+
+        <div class="card audio-bar" id="audioBar" hidden>
+          <div>
+            <strong>提醒语音</strong>
+            <p id="audioText" class="muted small"></p>
+          </div>
+          <audio id="audioPlayer" controls preload="metadata"></audio>
+        </div>
+
+        <div class="two-col">
+          <div class="card device-card">
+            <div class="card-head">
+              <span class="eyebrow">药盒状态</span>
+              <span id="deviceBadge" class="badge">—</span>
+            </div>
+            <div class="lid-row">
+              <span id="lidIcon" class="lid-icon" aria-hidden="true">▣</span>
+              <div>
+                <strong id="lidText">—</strong>
+                <p id="deviceMeta" class="muted small">—</p>
+                <p id="lastFaceCheckin" class="muted small">最近人脸识别：—</p>
+              </div>
+            </div>
+            <button id="openBtn" class="btn primary wide" type="button">开盖</button>
+          </div>
+
+          <div class="card quick-card">
+            <span class="eyebrow">快捷操作</span>
+            <button id="photoBtn" class="btn soft wide" type="button">拍照识药</button>
+            <button id="remindBtn" class="btn outline wide" type="button">模拟提醒</button>
+            <button id="takenBtn" class="btn ghost wide" type="button">标记已服用</button>
+          </div>
+        </div>
+
+        <section id="cameraCard" class="card camera-card" aria-labelledby="cameraTitle">
+          <div class="card-head">
+            <span id="cameraTitle" class="eyebrow">ESP32 实时预览</span>
+            <span id="cameraStatus" class="camera-status" role="status" aria-live="polite">准备中…</span>
+          </div>
+          <div class="camera-stage">
+            <img id="cameraPreview" class="camera-preview" width="240" height="240" alt="ESP32 板载摄像头实时画面（240×240）" decoding="async">
+            <div id="cameraPlaceholder" class="camera-placeholder">正在等待板子画面…</div>
+          </div>
+          <div class="camera-actions">
+            <button id="cameraRefreshBtn" class="btn outline" type="button">刷新画面</button>
+            <button id="cameraScanBtn" class="btn primary" type="button">用板子拍药盒</button>
+          </div>
+          <p class="hint camera-hint">画面约每 1.3 秒自动刷新；切到后台或其他页面时暂停。识药只给建议，不会写入药品库或用药记录。</p>
+          <div id="scanResult" class="scan-result" aria-live="polite" hidden>
+            <p class="scan-kicker">来自 ESP32 板子的识药建议</p>
+            <dl class="scan-fields">
+              <div><dt>药名</dt><dd id="scanName">—</dd></div>
+              <div><dt>规格</dt><dd id="scanSpec">—</dd></div>
+              <div><dt>用法</dt><dd id="scanUsage">—</dd></div>
+            </dl>
+            <p class="scan-notice">模型建议，必须人工核对；不会自动保存或标记已服用。</p>
+            <details id="scanRawDetails" class="scan-raw" hidden>
+              <summary>模型原始返回</summary>
+              <pre id="scanRaw"></pre>
+            </details>
+          </div>
+          <div id="scanError" class="scan-error" role="alert" hidden>
+            <p id="scanErrorText"></p>
+            <pre id="scanErrorRaw" hidden></pre>
+          </div>
+        </section>
+
+        <div class="section-head">
+          <h2>今日记录</h2>
+          <button class="text-btn" data-refresh="all" type="button">刷新</button>
+        </div>
+        <div id="todayEvents" class="list"></div>
+      </section>
+
+      <section id="tab-meds" class="tab-panel" aria-label="药品">
+        <div class="section-head">
+          <div>
+            <h2>用药计划</h2>
+            <p class="muted small">药名 / 规格 / 用法请以说明书或医嘱为准</p>
+          </div>
+          <span id="medCount" class="count-pill">0</span>
+        </div>
+
+        <details id="addMedDetails" class="card details-card">
+          <summary>添加药品</summary>
+          <form id="medForm" class="form" autocomplete="off" novalidate>
+            <label>
+              <span>药名 <em>*</em></span>
+              <input id="medName" name="name" type="text" maxlength="60" placeholder="例如：阿司匹林肠溶片" required>
+            </label>
+            <div class="form-row">
+              <label>
+                <span>规格</span>
+                <input id="medSpec" name="spec" type="text" maxlength="60" placeholder="例如：100mg">
+              </label>
+              <label>
+                <span>提醒时间</span>
+                <input id="medTimes" name="times" type="text" inputmode="text" placeholder="08:00, 20:00">
+              </label>
+            </div>
+            <label>
+              <span>用法（请照医嘱/说明书抄写）</span>
+              <input id="medUsage" name="usage" type="text" maxlength="120" placeholder="例如：每日一次，每次1片">
+            </label>
+            <p class="hint">多个时间用逗号分隔，24 小时制；留空则只保存药品，不参与提醒。本工具不做诊断或剂量建议。</p>
+            <button class="btn primary wide" type="submit">保存药品</button>
+          </form>
+        </details>
+
+        <div id="medList" class="list"></div>
+
+        <div class="section-head recycle-head">
+          <div>
+            <h2>已删除药品</h2>
+            <p class="muted small">回收站：删除的药品可在这里恢复，历史用药记录会保留</p>
+          </div>
+          <span id="deletedMedCount" class="count-pill">0</span>
+        </div>
+        <div id="deletedMedList" class="list"></div>
+      </section>
+
+      <section id="tab-events" class="tab-panel" aria-label="记录">
+        <div class="section-head">
+          <div>
+            <h2>用药记录</h2>
+            <p class="muted small">记录确认后才算“已服用”</p>
+          </div>
+          <button class="text-btn" id="eventsRefresh" type="button">刷新</button>
+        </div>
+
+        <form id="eventForm" class="card form compact-form" autocomplete="off">
+          <label>
+            <span>选择药品</span>
+            <select id="eventMedicine"></select>
+          </label>
+          <label>
+            <span>状态</span>
+            <select id="eventStatus">
+              <option value="taken">已服用</option>
+              <option value="missed">漏服</option>
+            </select>
+          </label>
+          <p id="eventPreview" class="event-preview" aria-live="polite">将记录：—</p>
+          <button class="btn primary wide" type="submit">记录一条</button>
+        </form>
+
+        <div id="eventList" class="list"></div>
+      </section>
+
+      <section id="tab-chat" class="tab-panel" aria-label="AI 对话">
+        <div class="section-head">
+          <div>
+            <h2>AI 对话</h2>
+            <p class="muted small">当前用药人：<span id="chatUserLabel">—</span></p>
+          </div>
+          <button class="text-btn" id="chatClearBtn" type="button">清空对话</button>
+        </div>
+
+        <p class="notice chat-disclaimer">AI 不是医生，<strong>不做诊断、不提供用药或剂量建议</strong>。回答仅供参考，身体不适或用药有疑问请咨询医生或药师；紧急情况请立即就医。</p>
+
+        <div class="chat-shell">
+          <div id="chatMessages" class="chat-messages" role="log" aria-live="polite" aria-label="对话消息"></div>
+          <form id="chatForm" class="chat-form" autocomplete="off">
+            <textarea id="chatInput" rows="1" maxlength="1000" placeholder="输入想说的话…" aria-label="输入对话内容"></textarea>
+            <button class="btn primary" id="chatSendBtn" type="submit">发送</button>
+          </form>
+          <p class="hint">Enter 发送，Shift+Enter 换行。AI 回复由网关调用大模型生成，可能不准确，请核对；它不能替代医生或药师。</p>
+        </div>
+      </section>
+
+      <section id="tab-summary" class="tab-panel" aria-label="用药小结">
+        <div class="section-head">
+          <div>
+            <h2>用药小结</h2>
+            <p class="muted small">仅回顾已记录的用药数据，不是医疗建议</p>
+          </div>
+          <button class="text-btn" id="summaryRefresh" type="button">刷新</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="小结周期">
+          <button class="seg-btn active" type="button" data-summary-days="7" aria-pressed="true">近 7 天</button>
+          <button class="seg-btn" type="button" data-summary-days="30" aria-pressed="false">近 30 天</button>
+        </div>
+
+        <div id="summaryContent" class="summary-content"></div>
+      </section>
+
+      <section id="tab-settings" class="tab-panel" aria-label="设置">
+        <div class="section-head">
+          <h2>连接与说明</h2>
+        </div>
+
+        <div class="card">
+          <span class="eyebrow">网关地址</span>
+          <p class="api-base"><code id="apiBase">—</code></p>
+          <p class="muted small">手机和电脑连同一个 WiFi / 手机热点，打开电脑 IP 的 8000 端口。网页只调用网关，不保存 API key。</p>
+          <button id="healthBtn" class="btn outline wide" type="button">测试连接</button>
+          <div id="healthResult" class="result-box" hidden></div>
+        </div>
+
+        <div class="card" id="userManageCard">
+          <span class="eyebrow">用药人管理</span>
+          <p class="muted small">每位用药人有各自的药品、记录、AI 对话和小结。添加后可随时在页面顶部切换。</p>
+          <div id="userList" class="user-list"></div>
+          <form id="userForm" class="form user-form" autocomplete="off" novalidate>
+            <div class="form-row">
+              <label>
+                <span>称呼 <em>*</em></span>
+                <input id="userName" name="name" type="text" maxlength="30" placeholder="例如：妈妈" required>
+              </label>
+              <label>
+                <span>关系</span>
+                <input id="userRelation" name="relation" type="text" maxlength="30" placeholder="例如：母亲">
+              </label>
+            </div>
+            <button class="btn primary wide" type="submit">添加用药人</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <span class="eyebrow">使用说明</span>
+          <ul class="tips">
+            <li>先点“拍照识药”，核对药名/规格/用法，再点“确认保存”。识药结果必须人工确认，看不清就重拍或手动改。</li>
+            <li>“模拟提醒”是手动触发，随时可用；“到点提醒”由网关后台在设定时间自动生成，显示在首页顶部，需要人工点“已服用”或“关闭”。</li>
+            <li>“开盖”会发命令给药盒；没有真机时，网关用虚拟药盒演示开盖状态。</li>
+            <li>只做用药提醒，<strong>不做诊断、不自动配药、不推荐剂量</strong>；有疑问请问医生或药师。</li>
+            <li>药品照片可能包含个人信息，请先去掉姓名/地址再分享。</li>
+          </ul>
+        </div>
+
+        <p class="footer-note">AI 智能药盒 · 软件先行原型</p>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="主导航">
+      <button class="nav-item active" data-tab="home" type="button"><span aria-hidden="true">⌂</span><small>首页</small></button>
+      <button class="nav-item" data-tab="meds" type="button"><span aria-hidden="true">▤</span><small>药品</small></button>
+      <button class="nav-item" data-tab="events" type="button"><span aria-hidden="true">◷</span><small>记录</small></button>
+      <button class="nav-item" data-tab="chat" type="button"><span aria-hidden="true">✦</span><small>AI 对话</small></button>
+      <button class="nav-item" data-tab="summary" type="button"><span aria-hidden="true">▦</span><small>用药小结</small></button>
+      <button class="nav-item" data-tab="settings" type="button"><span aria-hidden="true">⚙</span><small>设置</small></button>
+    </nav>
+  </div>
+
+  <input id="cameraInput" class="visually-hidden" type="file" accept="image/*" capture="environment" aria-label="选择药盒照片">
+
+  <div id="visionModal" class="modal" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="visionTitle">
+      <div class="modal-head">
+        <div>
+          <span class="eyebrow">拍照识药</span>
+          <h2 id="visionTitle">核对识药结果</h2>
+        </div>
+        <button id="closeVision" class="icon-btn" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <div id="visionLoading" class="vision-loading">
+        <span class="spinner" aria-hidden="true"></span>
+        <p>正在识别药盒标签，请稍等…</p>
+      </div>
+
+      <div id="visionBody" hidden>
+        <img id="visionPreview" class="preview" alt="待识别的药盒照片">
+        <p class="notice">模型只做辅助识别，<strong>必须人工核对</strong>；不确定的字段请留空或手动改，不要猜。</p>
+
+        <form id="visionForm" class="form" autocomplete="off" novalidate>
+          <label>
+            <span>药名 <em>*</em></span>
+            <input id="visionName" type="text" maxlength="60" required>
+          </label>
+          <div class="form-row">
+            <label>
+              <span>规格</span>
+              <input id="visionSpec" type="text" maxlength="60">
+            </label>
+            <label>
+              <span>用法</span>
+              <input id="visionUsage" type="text" maxlength="120">
+            </label>
+          </div>
+          <label>
+            <span>服药时间（可留空）</span>
+            <input id="visionTimes" name="times" type="text" inputmode="text" placeholder="例如：08:00, 20:00（多个用逗号分隔）">
+          </label>
+          <p class="hint">留空保存时<strong>不会设置提醒</strong>，只保存药品；可之后到“药品”页补时间。填写时用 24 小时制，多个时间用逗号分隔。</p>
+          <button class="btn primary wide" type="submit">确认保存</button>
+        </form>
+
+        <details class="raw-details">
+          <summary>模型原始返回</summary>
+          <pre id="visionRaw"></pre>
+        </details>
+
+        <div class="modal-actions">
+          <button id="retryVision" class="btn ghost wide" type="button">重新拍照</button>
+        </div>
+      </div>
+
+      <div id="visionError" class="vision-error" hidden>
+        <p id="visionErrorText"></p>
+        <pre id="visionErrorRaw" hidden></pre>
+        <div class="modal-actions">
+          <button id="retryVisionError" class="btn outline wide" type="button">重新拍照</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="undoBar" class="undo-bar" role="status" aria-live="polite" hidden>
+    <span id="undoText"></span>
+    <button id="undoDeleteBtn" class="btn" type="button">撤销</button>
+    <button id="undoDismiss" class="undo-close" type="button" aria-label="关闭撤销提示">×</button>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="./app.js"></script>
+</body>
+</html>

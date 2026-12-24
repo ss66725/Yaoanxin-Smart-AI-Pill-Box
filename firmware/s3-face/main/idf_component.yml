@@ -1,0 +1,5 @@
+dependencies:
+  esp32_s3_eye:
+    version: 6.0.0
+    override_path: ../components/esp32_s3_eye
+  espressif/esp32-camera: '*'

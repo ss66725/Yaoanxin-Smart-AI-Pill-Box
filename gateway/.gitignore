@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+tts_test.mp3
+data/
+*.apk

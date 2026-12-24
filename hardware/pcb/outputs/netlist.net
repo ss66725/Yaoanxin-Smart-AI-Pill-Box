@@ -1,0 +1,1300 @@
+PROTEL NETLIST 2.0
+[
+DESIGNATOR
+C1
+FOOTPRINT
+CAP-SMD_BD6.3-L6.6-W6.6-FD
+PARTTYPE
+XT470UF10V90RV0079
+DESCRIPTION
+容值:470uF;精度:±20%;额定电压:10V;纹波电流:120mA@120Hz;等效串联电阻(ESR):-;
+Component Kind
+Standard
+Footprint
+CAP-SMD_BD6.3-L6.6-W6.6-FD
+Designator
+C1
+LCSC Part Name
+470uF ±20% 10V
+Supplier Part
+C2992610
+Manufacturer
+KNSCHA(科尼盛)
+Manufacturer Part
+XT470UF10V90RV0079
+Supplier Footprint
+SMD,D6.3xL7.7mm
+JLCPCB Part Class
+Extended Part
+Datasheet
+https://item.szlcsc.com/datasheet/XT470UF10V90RV0079/3457670.html
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+CAP-SMD_BD6.3-L6.6-W6.6-FD
+Value
+470uF
+Tolerance
+±20%
+Voltage Rating
+10V
+Ripple Current
+120mA@120Hz
+Equivalent Series Resistance(ESR)
+-
+Diameter
+6.3mm
+Height - Seated (Max)
+7.7mm
+Lifetime
+2000hrs@105℃
+Operating Temperature
+-55℃~+105℃
+Polarity type
+有极性
+Name
+XT470UF10V90RV0079
+Description
+容值:470uF;精度:±20%;额定电压:10V;纹波电流:120mA@120Hz;等效串联电阻(ESR):-;
+Unique ID
+gge17
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I18
+Device
+XT470UF10V90RV0079
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+C2
+FOOTPRINT
+C0603
+PARTTYPE
+CC0603KRX7R9BB104
+DESCRIPTION
+容值:100nF;精度:±10%;额定电压:50V;温度系数:X7R;
+Component Kind
+Standard
+Footprint
+C0603
+Designator
+C2
+LCSC Part Name
+100nF ±10% 50V
+Supplier Part
+C14663
+Manufacturer
+YAGEO(国巨)
+Manufacturer Part
+CC0603KRX7R9BB104
+Supplier Footprint
+0603
+JLCPCB Part Class
+Basic Part
+Datasheet
+https://item.szlcsc.com/datasheet/CC0603KRX7R9BB104/15331.html
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+C0603_L1.6-W0.8-H0.8
+Value
+100nF
+Tolerance
+±10%
+Voltage Rating
+50V
+Temperature Coefficient
+X7R
+Name
+CC0603KRX7R9BB104
+Description
+容值:100nF;精度:±10%;额定电压:50V;温度系数:X7R;
+Unique ID
+gge18
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I19
+Device
+CC0603KRX7R9BB104
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+C3
+FOOTPRINT
+C0805
+PARTTYPE
+0805YD106MAT2A
+DESCRIPTION
+容值:10uF;精度:±20%;额定电压:16V;温度系数:X5R;
+Component Kind
+Standard
+Footprint
+C0805
+Designator
+C3
+LCSC Part Name
+10uF ±20% 16V
+Supplier Part
+C180486
+Manufacturer
+Kyocera AVX
+Manufacturer Part
+0805YD106MAT2A
+Supplier Footprint
+0805
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+C0805_L2.0-W1.3-H1.3
+Value
+10uF
+Tolerance
+±20%
+Voltage Rating
+16V
+Temperature Coefficient
+X5R
+Name
+10uF
+Description
+容值:10uF;精度:±20%;额定电压:16V;温度系数:X5R;
+Unique ID
+gge20
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I21
+Device
+0805YD106MAT2A
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+C4
+FOOTPRINT
+C0603
+PARTTYPE
+CC0603KRX7R9BB104
+DESCRIPTION
+容值:100nF;精度:±10%;额定电压:50V;温度系数:X7R;
+Component Kind
+Standard
+Footprint
+C0603
+Designator
+C4
+LCSC Part Name
+100nF ±10% 50V
+Supplier Part
+C14663
+Manufacturer
+YAGEO(国巨)
+Manufacturer Part
+CC0603KRX7R9BB104
+Supplier Footprint
+0603
+JLCPCB Part Class
+Basic Part
+Datasheet
+https://item.szlcsc.com/datasheet/CC0603KRX7R9BB104/15331.html
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+C0603_L1.6-W0.8-H0.8
+Value
+100nF
+Tolerance
+±10%
+Voltage Rating
+50V
+Temperature Coefficient
+X7R
+Name
+CC0603KRX7R9BB104
+Description
+容值:100nF;精度:±10%;额定电压:50V;温度系数:X7R;
+Unique ID
+gge21
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I22
+Device
+CC0603KRX7R9BB104
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+C5
+FOOTPRINT
+C0805
+PARTTYPE
+0805YD106MAT2A
+DESCRIPTION
+容值:10uF;精度:±20%;额定电压:16V;温度系数:X5R;
+Component Kind
+Standard
+Footprint
+C0805
+Designator
+C5
+LCSC Part Name
+10uF ±20% 16V
+Supplier Part
+C180486
+Manufacturer
+Kyocera AVX
+Manufacturer Part
+0805YD106MAT2A
+Supplier Footprint
+0805
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+C0805_L2.0-W1.3-H1.3
+Value
+10uF
+Tolerance
+±20%
+Voltage Rating
+16V
+Temperature Coefficient
+X5R
+Name
+10uF
+Description
+容值:10uF;精度:±20%;额定电压:16V;温度系数:X5R;
+Unique ID
+gge19
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I20
+Device
+0805YD106MAT2A
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+D1
+FOOTPRINT
+SMA_L4.3-W2.6-LS5.0-RD
+PARTTYPE
+SS34
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+SMA_L4.3-W2.6-LS5.0-RD
+Designator
+D1
+LCSC Part Name
+SS34
+Supplier Part
+C9900023345
+Manufacturer
+
+Manufacturer Part
+SS34
+Supplier Footprint
+SMA,DO-214AC
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+SMA_L4.3-W2.6-LS5.0-RD
+Name
+SS34
+Description
+
+Unique ID
+gge13
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I14
+Device
+SS34
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+D2
+FOOTPRINT
+SMA_L4.3-W2.6-LS5.0-RD
+PARTTYPE
+SS34
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+SMA_L4.3-W2.6-LS5.0-RD
+Designator
+D2
+LCSC Part Name
+SS34
+Supplier Part
+C9900023345
+Manufacturer
+
+Manufacturer Part
+SS34
+Supplier Footprint
+SMA,DO-214AC
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+SMA_L4.3-W2.6-LS5.0-RD
+Name
+SS34
+Description
+
+Unique ID
+gge14
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I15
+Device
+SS34
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+F1
+FOOTPRINT
+F1812
+PARTTYPE
+MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+F1812
+Designator
+F1
+LCSC Part Name
+MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W
+Supplier Part
+C9900020787
+Manufacturer
+
+Manufacturer Part
+MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W
+Supplier Footprint
+F1812
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+F1812_L4.5-W3.2-H1.0
+Name
+MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W
+Description
+
+Unique ID
+gge11
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I12
+Device
+MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J1
+FOOTPRINT
+HDR-TH_20P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x20P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_20P-P2.54-V-F
+Designator
+J1
+Add into BOM
+yes
+Supplier Part
+C50984
+Supplier Footprint
+插件
+3D Model Title
+HDR-F-2.54_1x20
+Description
+
+Name
+
+Unique ID
+gge1
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I2
+Device
+HDR-F_2.54_1x20P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J2
+FOOTPRINT
+HDR-TH_20P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x20P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_20P-P2.54-V-F
+Designator
+J2
+Add into BOM
+yes
+Supplier Part
+C50984
+Supplier Footprint
+插件
+3D Model Title
+HDR-F-2.54_1x20
+Description
+
+Name
+
+Unique ID
+gge2
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I3
+Device
+HDR-F_2.54_1x20P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J3
+FOOTPRINT
+HDR-TH_6P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x6P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_6P-P2.54-V-F
+Designator
+J3
+Add into BOM
+yes
+Supplier Part
+C40877
+Supplier Footprint
+插件
+3D Model Title
+HDR-TH_6P-P2.54-V-F
+Description
+
+Name
+
+Unique ID
+gge3
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I4
+Device
+HDR-F_2.54_1x6P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J4
+FOOTPRINT
+HDR-TH_7P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x7P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_7P-P2.54-V-F
+Designator
+J4
+Add into BOM
+yes
+Supplier Part
+C124418
+Supplier Footprint
+插件
+3D Model Title
+HDR-TH_7P-P2.54-F-LI-1X7P
+Description
+
+Name
+
+Unique ID
+gge4
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I5
+Device
+HDR-F_2.54_1x7P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J5
+FOOTPRINT
+HDR-TH_3P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x3P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_3P-P2.54-V-F
+Designator
+J5
+Add into BOM
+yes
+Supplier Part
+C541850
+Supplier Footprint
+插件
+3D Model Title
+HDR2.54-F-LI-1X3P
+Description
+
+Name
+
+Unique ID
+gge5
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I6
+Device
+HDR-F_2.54_1x3P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J6
+FOOTPRINT
+HDR-TH_3P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x3P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_3P-P2.54-V-F
+Designator
+J6
+Add into BOM
+yes
+Supplier Part
+C541850
+Supplier Footprint
+插件
+3D Model Title
+HDR2.54-F-LI-1X3P
+Description
+
+Name
+
+Unique ID
+gge6
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I7
+Device
+HDR-F_2.54_1x3P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J7
+FOOTPRINT
+HDR-TH_3P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x3P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_3P-P2.54-V-F
+Designator
+J7
+Add into BOM
+yes
+Supplier Part
+C541850
+Supplier Footprint
+插件
+3D Model Title
+HDR2.54-F-LI-1X3P
+Description
+
+Name
+
+Unique ID
+gge7
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I8
+Device
+HDR-F_2.54_1x3P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J8
+FOOTPRINT
+HDR-TH_6P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x6P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_6P-P2.54-V-F
+Designator
+J8
+Add into BOM
+yes
+Supplier Part
+C40877
+Supplier Footprint
+插件
+3D Model Title
+HDR-TH_6P-P2.54-V-F
+Description
+
+Name
+
+Unique ID
+gge8
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I9
+Device
+HDR-F_2.54_1x6P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J9
+FOOTPRINT
+HDR-TH_2P-P2.54-V-F
+PARTTYPE
+HDR-F_2.54_1x2P
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+HDR-TH_2P-P2.54-V-F
+Designator
+J9
+Add into BOM
+yes
+Supplier Part
+C49661
+Supplier Footprint
+插件
+3D Model Title
+HDR-TH_2P-P2.54-F-LI-1X2P
+Description
+
+Name
+
+Unique ID
+gge9
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I10
+Device
+HDR-F_2.54_1x2P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+J10
+FOOTPRINT
+CONN-TH_2P-P5.08_DB2EVC-5.08-2P-BK
+PARTTYPE
+KF2EDGK-5.08-2P
+DESCRIPTION
+
+Component Kind
+Standard
+Name
+KF2EDGK-5.08-2P
+Designator
+J10
+Footprint
+CONN-TH_2P-P5.08_DB2EVC-5.08-2P-BK
+LCSC Part Name
+KF2EDGK-5.08-2P
+Supplier Part
+C9900089420
+Manufacturer
+
+Manufacturer Part
+KF2EDGK-5.08-2P
+Supplier Footprint
+CONN-TH_2P-P5.08_DB2EVC-5.08-2P
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+CONN-TH_2P-P5.08_DB2EVC-5.08-2P-BK
+Description
+
+Unique ID
+gge10
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I11
+Device
+KF2EDGK-5.08-2P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+LED1
+FOOTPRINT
+LED0603-RD_GREEN
+PARTTYPE
+LED-0603G-FZ_GREEN
+DESCRIPTION
+
+Component Kind
+Standard
+Footprint
+LED0603-RD_GREEN
+Designator
+LED1
+LCSC Part Name
+LED-0603G-FZ_GREEN
+Supplier Part
+C9900007571
+Manufacturer
+
+Manufacturer Part
+LED-0603G-FZ_GREEN
+Supplier Footprint
+LED0603
+JLCPCB Part Class
+Extended Part
+Datasheet
+
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+LED0603-RD_GREEN
+Name
+LED-0603G-FZ_GREEN
+Description
+
+Unique ID
+gge16
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I17
+Device
+LED-0603G-FZ_GREEN
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+R1
+FOOTPRINT
+R0603
+PARTTYPE
+0603WAF1001T5E
+DESCRIPTION
+电阻类型:厚膜电阻;阻值:1kΩ;精度:±1%;功率:100mW;工作电压:75V;温度系数:±100ppm/℃;
+Component Kind
+Standard
+Footprint
+R0603
+Designator
+R1
+LCSC Part Name
+1kΩ ±1% 100mW 厚膜电阻
+Supplier Part
+C21190
+Manufacturer
+UNI-ROYAL(厚声)
+Manufacturer Part
+0603WAF1001T5E
+Supplier Footprint
+0603
+JLCPCB Part Class
+Basic Part
+Datasheet
+https://item.szlcsc.com/datasheet/0603WAF1001T5E/21904.html
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+R0603
+Type
+厚膜电阻
+Value
+1kΩ
+Tolerance
+±1%
+Power(Watts)
+100mW
+Voltage-Supply(Max)
+75V
+Temperature Coefficient
+±100ppm/℃
+Operating Temperature
+-55℃~+155℃
+Name
+1kΩ
+Description
+电阻类型:厚膜电阻;阻值:1kΩ;精度:±1%;功率:100mW;工作电压:75V;温度系数:±100ppm/℃;
+Unique ID
+gge15
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I16
+Device
+0603WAF1001T5E
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+[
+DESIGNATOR
+SW1
+FOOTPRINT
+SW-TH_2P-L15.0-W10.5-P5.00_KCD11-2P-R
+PARTTYPE
+KCD11-2P
+DESCRIPTION
+带灯:无;引脚样式:焊片;额定电流:1A;额定电压(AC):250V;额定电压(DC):-;电路结构:单刀单掷;工作寿命:1万次;
+Component Kind
+Standard
+Footprint
+SW-TH_2P-L15.0-W10.5-P5.00_KCD11-2P-R
+Designator
+SW1
+LCSC Part Name
+10.5*15mm 两脚两档跷板开关 黑色 停产
+Supplier Part
+C5884412
+Manufacturer
+SHOU HAN(首韩)
+Manufacturer Part
+KCD11-2P
+Supplier Footprint
+插件
+JLCPCB Part Class
+Extended Part
+Datasheet
+https://item.szlcsc.com/datasheet/KCD11-2P/6818740.html
+Supplier
+LCSC
+Add into BOM
+yes
+3D Model Title
+SW-TH_2P-L15.0-W10.5-P5.00_KCD11-2P-R
+Length
+15mm
+Width
+10.5mm
+Switch Height
+17.2mm
+Actuator Type
+凹面弯曲
+With Lamp
+无
+Termination Style
+焊片
+Actuator Color
+黑色
+Current Rating
+1A
+Voltage Rating (AC)
+250V
+Voltage Rating (DC)
+-
+Circuit
+单刀单掷
+Life
+1万次
+Operating Temperature
+0℃~+125℃
+Actuator Identifier
+- O
+Name
+KCD11-2P
+Description
+带灯:无;引脚样式:焊片;额定电流:1A;额定电压(AC):250V;额定电压(DC):-;电路结构:单刀单掷;工作寿命:1万次;
+Unique ID
+gge12
+Reuse Block
+
+Group ID
+
+Channel ID
+$1I13
+Device
+KCD11-2P
+PCB Layer
+TopLayer
+Convert to PCB
+yes
+
+*
+]
+(
+5V 
+C1-1 XT470UF10V90RV0079-1 Passive 
+C2-1 CC0603KRX7R9BB104-1 Passive 
+C5-1 0805YD106MAT2A-1 Passive 
+D1-1 SS34-1 Passive 
+D2-1 SS34-1 Passive 
+J4-1 HDR-F_2.54_1x7P-1 Passive 
+J4-3 HDR-F_2.54_1x7P-3 Passive 
+J9-1 HDR-F_2.54_1x2P-1 Passive 
+R1-1 0603WAF1001T5E-1 Passive 
+)
+(
+GND 
+C1-2 XT470UF10V90RV0079-2 Passive 
+C2-2 CC0603KRX7R9BB104-2 Passive 
+C3-2 0805YD106MAT2A-2 Passive 
+C4-2 CC0603KRX7R9BB104-2 Passive 
+C5-2 0805YD106MAT2A-2 Passive 
+J2-1 HDR-F_2.54_1x20P-1 Passive 
+J3-2 HDR-F_2.54_1x6P-2 Passive 
+J3-6 HDR-F_2.54_1x6P-6 Passive 
+J4-2 HDR-F_2.54_1x7P-2 Passive 
+J4-4 HDR-F_2.54_1x7P-4 Passive 
+J5-2 HDR-F_2.54_1x3P-2 Passive 
+J6-2 HDR-F_2.54_1x3P-2 Passive 
+J7-1 HDR-F_2.54_1x3P-1 Passive 
+J8-6 HDR-F_2.54_1x6P-6 Passive 
+J9-2 HDR-F_2.54_1x2P-2 Passive 
+J10-2 KF2EDGK-5.08-2P-2 Passive 
+LED1-1 LED-0603G-FZ_GREEN-1 Passive 
+)
+(
+3V3 
+C3-1 0805YD106MAT2A-1 Passive 
+C4-1 CC0603KRX7R9BB104-1 Passive 
+J1-1 HDR-F_2.54_1x20P-1 Passive 
+J3-1 HDR-F_2.54_1x6P-1 Passive 
+J5-1 HDR-F_2.54_1x3P-1 Passive 
+J6-1 HDR-F_2.54_1x3P-1 Passive 
+J8-5 HDR-F_2.54_1x6P-5 Passive 
+)
+(
+VSW 
+D1-2 SS34-2 Passive 
+SW1-2 KCD11-2P-2 Passive 
+)
+(
+DEV_5V0 
+D2-2 SS34-2 Passive 
+J1-20 HDR-F_2.54_1x20P-20 Passive 
+)
+(
+VIN 
+F1-1 MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W-1 Passive 
+J10-1 KF2EDGK-5.08-2P-1 Passive 
+)
+(
+VF 
+F1-2 MSM200/16_1812L系列FUSE/PTC/2.A/16V/0.8W-2 Passive 
+SW1-1 KCD11-2P-1 Passive 
+)
+(
+MIC_SD 
+J1-12 HDR-F_2.54_1x20P-12 Passive 
+J3-3 HDR-F_2.54_1x6P-3 Passive 
+)
+(
+SPARE_IO46 
+J1-13 HDR-F_2.54_1x20P-13 Passive 
+J8-3 HDR-F_2.54_1x6P-3 Passive 
+)
+(
+IR_OUT 
+J1-19 HDR-F_2.54_1x20P-19 Passive 
+J6-3 HDR-F_2.54_1x3P-3 Passive 
+)
+(
+TOUCH 
+J2-4 HDR-F_2.54_1x20P-4 Passive 
+J5-3 HDR-F_2.54_1x3P-3 Passive 
+)
+(
+AMP_LRC 
+J2-5 HDR-F_2.54_1x20P-5 Passive 
+J4-7 HDR-F_2.54_1x7P-7 Passive 
+)
+(
+SPARE_IO45 
+J2-7 HDR-F_2.54_1x20P-7 Passive 
+J8-2 HDR-F_2.54_1x6P-2 Passive 
+)
+(
+SPARE_IO0 
+J2-8 HDR-F_2.54_1x20P-8 Passive 
+J8-4 HDR-F_2.54_1x6P-4 Passive 
+)
+(
+UART_TX 
+J2-12 HDR-F_2.54_1x20P-12 Passive 
+J7-2 HDR-F_2.54_1x3P-2 Passive 
+)
+(
+UART_RX 
+J2-13 HDR-F_2.54_1x20P-13 Passive 
+J7-3 HDR-F_2.54_1x3P-3 Passive 
+)
+(
+SPARE_IO40 
+J2-14 HDR-F_2.54_1x20P-14 Passive 
+J8-1 HDR-F_2.54_1x6P-1 Passive 
+)
+(
+AMP_DIN 
+J2-15 HDR-F_2.54_1x20P-15 Passive 
+J4-5 HDR-F_2.54_1x7P-5 Passive 
+)
+(
+AMP_BCLK 
+J2-16 HDR-F_2.54_1x20P-16 Passive 
+J4-6 HDR-F_2.54_1x7P-6 Passive 
+)
+(
+MIC_SCK 
+J2-17 HDR-F_2.54_1x20P-17 Passive 
+J3-5 HDR-F_2.54_1x6P-5 Passive 
+)
+(
+MIC_WS 
+J2-18 HDR-F_2.54_1x20P-18 Passive 
+J3-4 HDR-F_2.54_1x6P-4 Passive 
+)
+(
+LED_A 
+LED1-2 LED-0603G-FZ_GREEN-2 Passive 
+R1-2 0603WAF1001T5E-2 Passive 
+)

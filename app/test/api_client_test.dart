@@ -1,0 +1,799 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:medbox_app/api/api_client.dart';
+import 'package:medbox_app/models.dart';
+
+void main() {
+  ApiClient clientWith(
+    Future<http.Response> Function(http.Request request) handler,
+  ) {
+    return ApiClient(
+      baseUrl: 'http://192.168.43.1:8000/',
+      client: MockClient(handler),
+    );
+  }
+
+  http.Response jsonResponse(Map<String, dynamic> body, [int status = 200]) {
+    return http.Response(
+      jsonEncode(body),
+      status,
+      headers: <String, String>{
+        'content-type': 'application/json; charset=utf-8',
+      },
+    );
+  }
+
+  test('health 解析版本与 mock 标记，并带 /api/health 路径', () async {
+    late Uri seen;
+    final api = clientWith((http.Request request) async {
+      seen = request.url;
+      return jsonResponse(<String, dynamic>{
+        'ok': true,
+        'version': '0.1.0',
+        'mock_device': true,
+        'tokenhub_mock': false,
+      });
+    });
+    final h = await api.health();
+    expect(seen.toString(), 'http://192.168.43.1:8000/api/health');
+    expect(h.version, '0.1.0');
+    expect(h.mockDevice, isTrue);
+    expect(h.tokenhubMock, isFalse);
+  });
+
+  test('HTTP 4xx/5xx 读取 error 字段并转中文提示', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': false,
+        'error': '缺少必填字段 name',
+      }, 400);
+    });
+    expect(
+      () => api.createMedicine(
+        name: '',
+        spec: '',
+        usage: '',
+        times: const <String>[],
+      ),
+      throwsA(
+        isA<ApiException>()
+            .having((ApiException e) => e.statusCode, 'statusCode', 400)
+            .having(
+              (ApiException e) => e.message,
+              'message',
+              contains('保存药品失败（HTTP 400）：缺少必填字段 name'),
+            ),
+      ),
+    );
+  });
+
+  test('HTTP 200 但 ok=false 也当失败', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{'ok': false, 'error': '没有可提醒的药品'});
+    });
+    expect(
+      () => api.triggerReminder(),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('没有可提醒的药品'),
+        ),
+      ),
+    );
+  });
+
+  test('非 JSON 响应（例如地址填错返回 HTML）给出中文提示', () async {
+    final api = clientWith((http.Request request) async {
+      return http.Response('<html>404 Not Found</html>', 404);
+    });
+    expect(
+      () => api.fetchDashboard(),
+      throwsA(
+        isA<ApiException>()
+            .having((ApiException e) => e.statusCode, 'statusCode', 404)
+            .having(
+              (ApiException e) => e.message,
+              'message',
+              contains('不是 JSON'),
+            ),
+      ),
+    );
+  });
+
+  test('FastAPI 风格的 detail 错误（字符串与 422 列表）也能转成中文提示', () async {
+    final api = clientWith((http.Request request) async {
+      if (request.url.path == '/api/events') {
+        return jsonResponse(<String, dynamic>{
+          'detail': <dynamic>[
+            <String, dynamic>{
+              'loc': <String>['body', 'type'],
+              'msg': 'Field required',
+            },
+          ],
+        }, 422);
+      }
+      return jsonResponse(<String, dynamic>{'detail': '药品不存在'}, 404);
+    });
+    expect(
+      () => api.deleteMedicine(9),
+      throwsA(
+        isA<ApiException>()
+            .having((ApiException e) => e.statusCode, 'statusCode', 404)
+            .having(
+              (ApiException e) => e.message,
+              'message',
+              contains('删除药品失败（HTTP 404）：药品不存在'),
+            ),
+      ),
+    );
+    expect(
+      () => api.createEvent(type: 'taken'),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('Field required'),
+        ),
+      ),
+    );
+  });
+
+  test('SocketException → 中文无法连接提示', () async {
+    final api = clientWith((http.Request request) async {
+      throw const SocketException('Connection refused');
+    });
+    expect(
+      () => api.fetchDashboard(),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          allOf(contains('无法连接网关'), contains('http://192.168.43.1:8000')),
+        ),
+      ),
+    );
+  });
+
+  test('ClientException → 中文无法连接提示', () async {
+    final api = clientWith((http.Request request) async {
+      throw http.ClientException(
+        'Connection closed before full header was received',
+      );
+    });
+    expect(
+      () => api.health(),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('无法连接网关'),
+        ),
+      ),
+    );
+  });
+
+  test('请求体：开盖、事件、提醒、添加/删除药品符合契约', () async {
+    final calls = <String, Map<String, dynamic>>{};
+    final api = clientWith((http.Request request) async {
+      final path = request.url.path;
+      if (request.method == 'POST' || request.method == 'PUT') {
+        calls['${request.method} $path'] =
+            jsonDecode(request.body) as Map<String, dynamic>;
+      } else {
+        calls['${request.method} $path'] = request.url.queryParameters.map(
+          (String k, String v) => MapEntry<String, dynamic>(k, v),
+        );
+      }
+      switch (path) {
+        case '/api/device/open':
+          return jsonResponse(<String, dynamic>{'ok': true, 'command_id': 123});
+        case '/api/events':
+          if (request.method == 'GET') {
+            return jsonResponse(<String, dynamic>{
+              'ok': true,
+              'items': <dynamic>[],
+            });
+          }
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'item': <String, dynamic>{
+              'id': 5,
+              'medicine_id': 1,
+              'type': 'taken',
+              'scheduled_at': null,
+              'created_at': '2026-12-23T23:00:00+08:00',
+            },
+          });
+        case '/api/reminders/trigger':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'medicine': <String, dynamic>{'id': 1, 'name': '示例药'},
+            'text': '该吃药了，示例药，请按医嘱。',
+            'audio_url': '/api/audio/tts_1.mp3',
+          });
+        case '/api/medicines':
+          if (request.method == 'GET') {
+            return jsonResponse(<String, dynamic>{
+              'ok': true,
+              'items': <dynamic>[],
+            });
+          }
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'item': <String, dynamic>{
+              'id': 9,
+              'name': '示例药',
+              'spec': '100mg',
+              'usage': '按医嘱',
+              'times': <String>['08:00'],
+              'active': true,
+            },
+          }, 201);
+        default:
+          if (request.method == 'DELETE') {
+            return jsonResponse(<String, dynamic>{'ok': true, 'deleted': 1});
+          }
+          return jsonResponse(<String, dynamic>{
+            'ok': false,
+            'error': 'not found',
+          }, 404);
+      }
+    });
+
+    final commandId = await api.openDevice(reason: 'manual', medicineId: null);
+    expect(commandId, 123);
+    expect(calls['POST /api/device/open'], <String, dynamic>{
+      'reason': 'manual',
+      'medicine_id': null,
+      'user_id': 1,
+    });
+
+    final created = await api.createMedicine(
+      name: '示例药',
+      spec: '100mg',
+      usage: '按医嘱',
+      times: const <String>['08:00'],
+    );
+    expect(created.id, 9);
+    expect(calls['POST /api/medicines'], <String, dynamic>{
+      'name': '示例药',
+      'spec': '100mg',
+      'usage': '按医嘱',
+      'times': <String>['08:00'],
+      'active': true,
+      'user_id': 1,
+    });
+
+    await api.deleteMedicine(9);
+    expect(calls.containsKey('DELETE /api/medicines/9'), isTrue);
+
+    final events = await api.fetchEvents(limit: 50);
+    expect(events, isEmpty);
+    expect(calls['GET /api/events'], <String, dynamic>{
+      'limit': '50',
+      'user_id': '1',
+    });
+
+    final record = await api.createEvent(medicineId: 1, type: 'taken');
+    expect(record.id, 5);
+    expect(calls['POST /api/events'], <String, dynamic>{
+      'medicine_id': 1,
+      'type': 'taken',
+      'scheduled_at': null,
+      'user_id': 1,
+    });
+
+    final reminder = await api.triggerReminder();
+    expect(calls['POST /api/reminders/trigger'], <String, dynamic>{
+      'user_id': 1,
+    });
+    expect(reminder.text, '该吃药了，示例药，请按医嘱。');
+    expect(reminder.audioUrl, '/api/audio/tts_1.mp3');
+    expect(reminder.medicineName, '示例药');
+  });
+
+  test(
+    'POST /api/vision：multipart 字段名 file、文件名与类型正确，解析 medicine/raw/need_confirm',
+    () async {
+      late http.Request captured;
+      final api = clientWith((http.Request request) async {
+        captured = request;
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'medicine': <String, dynamic>{
+            'name': '阿司匹林肠溶片',
+            'spec': '100mg',
+            'usage': '每日一次，每次1片',
+          },
+          'raw': '{"name":"阿司匹林肠溶片"}',
+          'need_confirm': true,
+        });
+      });
+      final bytes = Uint8List.fromList(<int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        1,
+        2,
+        3,
+        4,
+      ]);
+      final result = await api.recognizeMedicine(
+        bytes,
+        filename: 'medicine.png',
+        contentType: 'image/png',
+      );
+      expect(result.name, '阿司匹林肠溶片');
+      expect(result.spec, '100mg');
+      expect(result.usage, '每日一次，每次1片');
+      expect(result.needConfirm, isTrue);
+      expect(result.raw, contains('阿司匹林'));
+      expect(captured.method, 'POST');
+      expect(captured.url.path, '/api/vision');
+      expect(captured.url.queryParameters['user_id'], '1');
+      expect(
+        captured.headers['content-type'],
+        startsWith('multipart/form-data; boundary='),
+      );
+      final body = latin1.decode(captured.bodyBytes);
+      expect(body, contains('name="file"'));
+      expect(body, contains('filename="medicine.png"'));
+      expect(body, contains('content-type: image/png'));
+      expect(body, contains('name="user_id"'));
+    },
+  );
+
+  test('POST /api/vision 解析失败时保留模型 raw 原文', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': false,
+        'error': '识药结果解析失败',
+        'raw': '模型返回了一段无法解析的文本',
+      });
+    });
+    expect(
+      () => api.recognizeMedicine(
+        Uint8List.fromList(<int>[1, 2, 3]),
+        filename: 'medicine.jpg',
+        contentType: 'image/jpeg',
+      ),
+      throwsA(
+        isA<ApiException>()
+            .having(
+              (ApiException e) => e.message,
+              'message',
+              contains('识药结果解析失败'),
+            )
+            .having((ApiException e) => e.raw, 'raw', '模型返回了一段无法解析的文本'),
+      ),
+    );
+  });
+
+  test('超过 8MB 的图片在本地就被拒绝（不发起请求）', () async {
+    var requested = false;
+    final api = clientWith((http.Request request) async {
+      requested = true;
+      return jsonResponse(<String, dynamic>{'ok': true});
+    });
+    final big = Uint8List(ApiClient.maxVisionBytes + 1);
+    expect(
+      () => api.recognizeMedicine(
+        big,
+        filename: 'medicine.jpg',
+        contentType: 'image/jpeg',
+      ),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('8 MB'),
+        ),
+      ),
+    );
+    expect(requested, isFalse);
+  });
+
+  test('请求超时 60 秒由 ApiClient 统一设置', () {
+    expect(ApiClient.requestTimeout, const Duration(seconds: 60));
+  });
+
+  test('userId 切换后 GET / DELETE 请求都带 user_id 查询参数', () async {
+    final seen = <String, Uri>{};
+    final api = clientWith((http.Request request) async {
+      seen['${request.method} ${request.url.path}'] = request.url;
+      final path = request.url.path;
+      if (request.method == 'DELETE' && path == '/api/chat/messages') {
+        return jsonResponse(<String, dynamic>{'ok': true, 'cleared': 2});
+      }
+      if (request.method == 'DELETE') {
+        return jsonResponse(<String, dynamic>{'ok': true, 'deleted': 1});
+      }
+      if (request.method == 'POST') {
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'item': <String, dynamic>{
+            'id': 5,
+            'name': '示例药',
+            'spec': '100mg',
+            'usage': '按医嘱',
+            'times': <String>['08:00'],
+            'active': true,
+            'user_id': 2,
+            'deleted_at': null,
+          },
+        });
+      }
+      switch (path) {
+        case '/api/dashboard':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'device': <String, dynamic>{
+              'id': 'medbox-01',
+              'lid': 'closed',
+              'online': true,
+              'mode': 'mock',
+            },
+            'medicines_count': 0,
+            'next': null,
+            'today_events': <dynamic>[],
+          });
+        case '/api/device/state':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'device': <String, dynamic>{
+              'id': 'medbox-01',
+              'lid': 'closed',
+              'online': true,
+              'mode': 'mock',
+            },
+          });
+        case '/api/medicines/deleted':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'items': <dynamic>[
+              <String, dynamic>{
+                'id': 9,
+                'user_id': 2,
+                'name': '已删药',
+                'spec': '',
+                'usage': '',
+                'times': <String>[],
+                'active': true,
+                'deleted_at': '2026-12-24T10:00:00+08:00',
+              },
+            ],
+          });
+        case '/api/medicines':
+        case '/api/events':
+        case '/api/chat/messages':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'items': <dynamic>[],
+          });
+        case '/api/summary':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'user': <String, dynamic>{'id': 2, 'name': '李四', 'relation': '家人'},
+            'days': 30,
+            'since': '2026-11-25',
+            'until': '2026-12-24',
+            'totals': <String, dynamic>{
+              'taken': 3,
+              'missed': 1,
+              'reminder': 2,
+              'opened': 1,
+            },
+            'recorded_count': 4,
+            'taken_rate': 0.75,
+            'by_medicine': <dynamic>[],
+            'daily': <dynamic>[],
+            'text': 'ok',
+            'disclaimer': 'd',
+          });
+        default:
+          return jsonResponse(<String, dynamic>{
+            'ok': false,
+            'error': 'not found',
+          }, 404);
+      }
+    });
+    api.userId = 2;
+
+    await api.fetchDashboard();
+    await api.fetchDeviceState();
+    await api.fetchMedicines();
+    final deleted = await api.fetchDeletedMedicines();
+    expect(deleted.single.deletedAt, '2026-12-24T10:00:00+08:00');
+    expect(deleted.single.userId, 2);
+    await api.fetchEvents(limit: 20);
+    await api.fetchChatMessages(limit: 100);
+    final summary = await api.fetchSummary(days: 30);
+    expect(summary.takenRate, 0.75);
+    await api.deleteMedicine(5);
+    final restored = await api.restoreMedicine(5);
+    expect(restored.id, 5);
+    expect(await api.clearChatMessages(), 2);
+
+    expect(seen['GET /api/dashboard']!.queryParameters['user_id'], '2');
+    expect(seen['GET /api/device/state']!.queryParameters['user_id'], '2');
+    expect(seen['GET /api/medicines']!.queryParameters['user_id'], '2');
+    expect(seen['GET /api/medicines/deleted']!.queryParameters['user_id'], '2');
+    expect(seen['GET /api/events']!.queryParameters, <String, String>{
+      'limit': '20',
+      'user_id': '2',
+    });
+    expect(seen['GET /api/chat/messages']!.queryParameters, <String, String>{
+      'limit': '100',
+      'user_id': '2',
+    });
+    expect(seen['GET /api/summary']!.queryParameters, <String, String>{
+      'days': '30',
+      'user_id': '2',
+    });
+    expect(seen['DELETE /api/medicines/5']!.queryParameters, <String, String>{
+      'user_id': '2',
+    });
+    expect(
+      seen['POST /api/medicines/5/restore']!.queryParameters,
+      <String, String>{'user_id': '2'},
+    );
+    expect(seen['DELETE /api/chat/messages']!.queryParameters, <String, String>{
+      'user_id': '2',
+    });
+    expect(api.userId, 2);
+  });
+
+  test('userId 切换后 JSON 请求体都带 user_id（开盖/药品/事件/提醒/对话）', () async {
+    final bodies = <String, Map<String, dynamic>>{};
+    final api = clientWith((http.Request request) async {
+      final path = request.url.path;
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      bodies['${request.method} $path'] = body;
+      switch (path) {
+        case '/api/device/open':
+          return jsonResponse(<String, dynamic>{'ok': true, 'command_id': 1});
+        case '/api/medicines':
+          if (request.method == 'PATCH') {
+            return jsonResponse(<String, dynamic>{
+              'ok': true,
+              'item': <String, dynamic>{
+                'id': 5,
+                'name': '示例药',
+                'active': body['active'],
+                'user_id': 2,
+              },
+            });
+          }
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'item': <String, dynamic>{
+              'id': 5,
+              'name': '示例药',
+              'active': true,
+              'user_id': 2,
+            },
+          }, 201);
+        case '/api/medicines/5':
+          if (request.method == 'PATCH') {
+            return jsonResponse(<String, dynamic>{
+              'ok': true,
+              'item': <String, dynamic>{
+                'id': 5,
+                'name': '示例药',
+                'active': body['active'],
+                'user_id': 2,
+              },
+            });
+          }
+          return jsonResponse(<String, dynamic>{
+            'ok': false,
+            'error': 'not found',
+          }, 404);
+        case '/api/events':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'item': <String, dynamic>{'id': 7, 'type': 'taken', 'user_id': 2},
+          });
+        case '/api/reminders/trigger':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'text': '该吃药了',
+            'audio_url': '',
+            'medicine': null,
+          });
+        case '/api/chat':
+          return jsonResponse(<String, dynamic>{
+            'ok': true,
+            'reply': '好的',
+            'user_message_id': 11,
+            'assistant_message_id': 12,
+          });
+        default:
+          return jsonResponse(<String, dynamic>{
+            'ok': false,
+            'error': 'not found',
+          }, 404);
+      }
+    });
+    api.userId = 2;
+    await api.openDevice(reason: 'manual');
+    await api.createMedicine(
+      name: '示例药',
+      spec: '',
+      usage: '',
+      times: const <String>[],
+    );
+    await api.updateMedicineActive(5, false);
+    await api.createEvent(medicineId: 5, type: 'taken');
+    await api.triggerReminder(medicineId: 5);
+    final reply = await api.sendChatMessage('今天吃了吗？');
+    expect(reply.reply, '好的');
+    expect(reply.userMessageId, 11);
+    expect(reply.assistantMessageId, 12);
+
+    expect(bodies['POST /api/device/open']!['user_id'], 2);
+    expect(bodies['POST /api/medicines']!['user_id'], 2);
+    expect(bodies['PATCH /api/medicines/5'], <String, dynamic>{
+      'active': false,
+      'user_id': 2,
+    });
+    expect(bodies['POST /api/events']!['user_id'], 2);
+    expect(bodies['POST /api/reminders/trigger'], <String, dynamic>{
+      'user_id': 2,
+      'medicine_id': 5,
+    });
+    expect(bodies['POST /api/chat'], <String, dynamic>{
+      'message': '今天吃了吗？',
+      'user_id': 2,
+    });
+
+    api.userId = 0;
+    expect(api.userId, 1);
+  });
+
+  test('用药人接口：GET/POST/PATCH /api/users 解析与请求体', () async {
+    final calls = <String, Map<String, dynamic>>{};
+    final api = clientWith((http.Request request) async {
+      final path = request.url.path;
+      final body = request.body.trim().isEmpty
+          ? <String, dynamic>{}
+          : jsonDecode(request.body) as Map<String, dynamic>;
+      if (request.method == 'GET') {
+        calls['GET $path'] = request.url.queryParameters.map(
+          (String k, String v) => MapEntry<String, dynamic>(k, v),
+        );
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'default_user_id': 1,
+          'items': <dynamic>[
+            <String, dynamic>{
+              'id': 1,
+              'name': '张三',
+              'relation': '本人',
+              'created_at': '2026-12-24T09:00:00+08:00',
+              'updated_at': '2026-12-24T09:00:00+08:00',
+            },
+            <String, dynamic>{'id': 2, 'name': '李四', 'relation': '家人'},
+          ],
+        });
+      }
+      calls['${request.method} $path'] = body;
+      return jsonResponse(<String, dynamic>{
+        'ok': true,
+        'item': <String, dynamic>{
+          'id': 3,
+          'name': body['name'] ?? '李四',
+          'relation': body['relation'] ?? '家人',
+        },
+      });
+    });
+    final users = await api.fetchUsers();
+    expect(users, hasLength(2));
+    expect(users.first.name, '张三');
+    expect(users.first.relation, '本人');
+    expect(users.first.displayName, '张三');
+    expect(users[1].id, 2);
+    expect(calls['GET /api/users'], isEmpty);
+
+    final created = await api.createUser(name: '王五', relation: '邻居');
+    expect(created.id, 3);
+    expect(calls['POST /api/users'], <String, dynamic>{
+      'name': '王五',
+      'relation': '邻居',
+    });
+
+    final updated = await api.updateUser(3, name: '王五五');
+    expect(updated.name, '王五五');
+    expect(calls['PATCH /api/users/3'], <String, dynamic>{'name': '王五五'});
+    expect(
+      () => api.updateUser(3),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('没有需要修改的内容'),
+        ),
+      ),
+    );
+    expect(UserInfo.fromJson(<String, dynamic>{'id': 9}).displayName, '用药人 #9');
+  });
+
+  test('Chat：历史消息解析、role 标记，清空返回 cleared', () async {
+    final api = clientWith((http.Request request) async {
+      if (request.method == 'GET') {
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'items': <dynamic>[
+            <String, dynamic>{
+              'id': 1,
+              'user_id': 1,
+              'role': 'user',
+              'content': '今天吃药了吗？',
+              'created_at': '2026-12-24T10:00:00+08:00',
+            },
+            <String, dynamic>{
+              'id': 2,
+              'user_id': 1,
+              'role': 'assistant',
+              'content': '今天还没有记录。',
+              'created_at': '2026-12-24T10:00:02+08:00',
+            },
+          ],
+        });
+      }
+      if (request.method == 'DELETE') {
+        return jsonResponse(<String, dynamic>{'ok': true, 'cleared': '2'});
+      }
+      return jsonResponse(<String, dynamic>{
+        'ok': false,
+        'error': 'unexpected',
+      }, 500);
+    });
+    final items = await api.fetchChatMessages();
+    expect(items.map((ChatMessage m) => m.content).toList(), <String>[
+      '今天吃药了吗？',
+      '今天还没有记录。',
+    ]);
+    expect(items.first.isUser, isTrue);
+    expect(items.last.isUser, isFalse);
+    expect(items.last.roleLabel, 'AI 助手');
+    expect(await api.clearChatMessages(), 2);
+  });
+
+  test('Summary：taken_rate 为 null、缺省列表时安全解析', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': true,
+        'user': <String, dynamic>{'id': 1, 'name': '张三', 'relation': '本人'},
+        'days': 7,
+        'since': '2026-12-18',
+        'until': '2026-12-24',
+        'totals': <String, dynamic>{
+          'taken': 0,
+          'missed': 0,
+          'reminder': 1,
+          'opened': 0,
+        },
+        'recorded_count': 0,
+        'taken_rate': null,
+        'text': '暂无足够记录',
+        'disclaimer': '仅作提醒参考，不构成医疗建议',
+      });
+    });
+    final s = await api.fetchSummary(days: 7);
+    expect(s.takenRate, isNull);
+    expect(s.recordedCount, 0);
+    expect(s.byMedicine, isEmpty);
+    expect(s.daily, isEmpty);
+    expect(s.totals.reminder, 1);
+    expect(s.disclaimer, contains('不构成医疗建议'));
+    expect(s.user?.displayName, '张三');
+  });
+}

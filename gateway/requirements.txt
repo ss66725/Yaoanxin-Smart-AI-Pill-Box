@@ -1,0 +1,8 @@
+# AI 智能药盒网关依赖（Python 3.12；已在 medbox-gateway/.venv 中验证）
+# 安装：
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+fastapi>=0.115,<1.0
+uvicorn>=0.29,<1.0
+httpx>=0.27,<1.0
+python-multipart>=0.0.9,<1.0
+pytest>=8.0,<10.0
