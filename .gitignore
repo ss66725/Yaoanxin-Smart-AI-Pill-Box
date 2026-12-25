@@ -101,3 +101,4 @@ app/android/**/build/
 *.map
 *.apk
 *.aab
+docs/printing/打印图片/
