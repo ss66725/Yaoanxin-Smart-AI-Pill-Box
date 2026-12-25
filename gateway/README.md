@@ -1,10 +1,10 @@
 # AI 智能药盒 · PC 网关（medbox-gateway）
 
-> 公开仓库组件说明：最新总览见根 [README](../README.md)；本文保留网关实现/测试细节。`.env` 不随仓库分发，请从 `.env.example` 复制（默认离线 mock）。
+FastAPI + SQLite（标准库 `sqlite3`）实现的局域网网关：v1 对应 [`API_CONTRACT.md`](../API_CONTRACT.md)（已冻结），v0.2 对应 [`API_CONTRACT-v0.2.md`](../API_CONTRACT-v0.2.md)，2026-12-25 又增补了三仓舵机 / 环境 / 按键确认 / 语音入口（见第 5 节）。
 
-FastAPI + SQLite（标准库 `sqlite3`）实现的局域网网关，严格对应仓库根目录的 [`API_CONTRACT.md`](../docs/API_CONTRACT-v1.md)（v1，已冻结）。
-
-> **v0.2（2026-12-24）：** 当前网关已在 v1 基础上增加多用药人档案（`/api/users`）、按人隔离的药品/事件/提醒、药品软删除与回收站恢复、AI 文字对话历史（`/api/chat/messages`）、确定性“用药小结”（`/api/summary`）、时间输入全角冒号容错，以及并行加入的 ESP32 板载摄像头预览/抓图识药。旧客户端不带 `user_id` 时仍使用默认用药人 id=1。新接口详见 [`API_CONTRACT-v0.2.md`](../docs/API_CONTRACT-v0.2.md)。数据库启动时自动迁移旧库，历史数据归到默认用户；不修改 `.env`。
+> **v0.2（2026-12-24）：** 当前网关已在 v1 基础上增加多用药人档案（`/api/users`）、按人隔离的药品/事件/提醒、药品软删除与回收站恢复、AI 文字对话历史（`/api/chat/messages`）、确定性“用药小结”（`/api/summary`）、时间输入全角冒号容错，以及并行加入的 ESP32 板载摄像头预览/抓图识药。旧客户端不带 `user_id` 时仍使用默认用药人 id=1。新接口详见 [`API_CONTRACT-v0.2.md`](../API_CONTRACT-v0.2.md)。数据库启动时自动迁移旧库，历史数据归到默认用户；不修改 `.env`。
+>
+> **2026-12-25 增补（设备控制/环境/语音）：** 新增 `POST /api/device/servo`、`POST+GET /api/device/servo_state`、`POST /api/device/confirm_taken`（单用户、`request_id` 幂等）、`POST+GET /api/device/environment`（DHT11 阈值、只在状态迁移写告警）、`POST /api/device/voice_ask`（ASR→chat→PCM TTS）；`GET /api/device/command` 兼容旧 `open` 并新增 `servo`（带 `slot/action/angle`）；`/api/audio` 支持 `.pcm`；dashboard 新增 `servo_states` / `environment` / `environment_alerts`。全量 `pytest` **186 passed**。这些接口**已实现但未与真板联调**（见第 7 节）。
 
 - 手机/Web/Flutter App 只访问本网关的 `/api/*`，**不直接调用 TokenHub**；TokenHub Key 只保存在本机 `medbox-gateway/.env`（不进仓库/App/日志）。
 - 视觉识药、ASR、TTS、对话全部在网关侧调用 TokenHub；任何上游失败都会转成 `{"ok": false, "error": "..."}`，不会把 500 堆栈或 Key 抛给 App。
@@ -65,9 +65,13 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 | `DB_PATH` | `data/medbox.db` | SQLite 路径；相对路径按 `medbox-gateway` 目录解析 |
 | `SAVE_UPLOADS` | `0` | 1=调试用，把识药图片 / ASR 音频原件存到 `data/uploads/`；默认不保存 |
 | `DEVICE_ID` | `medbox-01` | 可选：设备编号（一般不用改） |
-| `BOARD_URL` | `http://192.168.43.10:8080` | ESP32 板载预览 HTTP 服务地址（`GET {BOARD_URL}/frame.rgb565`，240×240 RGB565 big-endian；换热点/IP 时要同步改） |
+| `BOARD_URL` | `http://10.164.233.157:8080` | ESP32 板载预览 HTTP 服务地址（`GET {BOARD_URL}/frame.rgb565`，240×240 RGB565 big-endian；换热点/IP 时要同步改） |
 | `SCHEDULER_ENABLED` | `1` | P1：1=启动到点自动提醒后台循环；0=关闭（单测/临时调试）。未写入 `.env` 时也默认开启 |
 | `SCHEDULER_INTERVAL_SECONDS` | `15` | P1：调度检查间隔（秒），最小 5；非法/非有限值回落 15 |
+| `ENV_TEMP_MIN_C` | `2` | DHT11 环境阈值：温度下限（℃）。低于它算告警；上下限写反了会自动对调 |
+| `ENV_TEMP_MAX_C` | `30` | DHT11 环境阈值：温度上限（℃）。高于它算告警 |
+| `ENV_HUMIDITY_MIN_PCT` | `20` | DHT11 环境阈值：湿度下限（%）。低于它算告警 |
+| `ENV_HUMIDITY_MAX_PCT` | `70` | DHT11 环境阈值：湿度上限（%）。高于它算告警 |
 
 > `.env` 里已有真实 Key 时：**不要**把 `.env` 发到聊天、提交到 Git 或打包进 App；README / 日志 / 测试里均不出现 Key。
 > 环境变量优先于 `.env`（`load_dotenv` 不覆盖已有环境变量），因此可以临时 `set TOKENHUB_MOCK=1` 覆盖开关。
@@ -158,16 +162,23 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 | GET | `/api/medicines` | 药品列表（按 id 升序），`items[]` 含 `id,name,spec,usage,times[],active,created_at` |
 | POST | `/api/medicines` | 新增，201。`name` 必填；`times` 每项严格 `HH:MM`（空数组合法，去重保序）；`spec/usage` 可省略；`active` 默认 true |
 | DELETE | `/api/medicines/{id}` | 删除并返回 `{"ok":true,"deleted":1}`（不存在 404）；相关 events 保留作历史 |
-| GET | `/api/dashboard` | 首页数据：`device{id,lid,online,mode,last_seen}`、`medicines_count`、`next`、`today_events`、`due_reminders`，以及 `last_face_checkin`（最近真实人脸识别，可能为 null）与 `face_checkins`（最近 5 条）；人脸记录独立于用药 events |
+| GET | `/api/dashboard` | 首页数据：`device{id,lid,online,mode,last_seen}`、`medicines_count`、`next`、`today_events`、`due_reminders`，以及 `last_face_checkin`（最近真实人脸识别，可能为 null）与 `face_checkins`（最近 5 条）；人脸记录独立于用药 events。**新增**：`servo_states`（固定 1..3 三仓）、`environment`（未上报时为 `null`，否则含扁平的 `temp_c/humidity_pct/updated_at/alert/reasons` + `latest` + `thresholds`）、`environment_alerts`（最近 5 条告警/恢复记录）。旧键一个都没删 |
 | POST | `/api/vision` | multipart 字段 `file`（jpg/png/webp，≤8MB）→ `{ok, medicine:{name,spec,usage}, raw, need_confirm:true}`；解析失败/上游失败：502 + `{ok:false,error,raw}`；不自动写药品库、不保存原图（`SAVE_UPLOADS=1` 除外） |
 | POST | `/api/tts` | JSON `{text, voice_id?}` → `{ok,text,audio_url}`；文本规整空白后超过 100 字符截断，返回的 `text` 是实际合成的文本；音频下载保存到 `data/audio/` |
-| GET | `/api/audio/{filename}` | 返回 `audio/mpeg`；只允许 basename + 白名单字符，解析后必须位于 `data/audio/`（防路径穿越），不存在 404 |
+| GET | `/api/audio/{filename}` | `.mp3` 返回 `audio/mpeg`，`.pcm` 返回 `audio/L16`（裸 16-bit 小端单声道，s16le）；只允许 basename + 白名单字符 + `.mp3/.pcm` 扩展名，解析后必须位于 `data/audio/`（防路径穿越），不存在 404 |
 | POST | `/api/asr` | multipart 字段 `file`（wav/mp3/m4a/aac/ogg，≤3MB）→ `{ok,text}` |
 | POST | `/api/chat` | JSON `{message}` → `{ok,reply}`（P1；system prompt 限制不做诊断/剂量/处方建议，简短回答） |
 | POST | `/api/device/open` | JSON `{reason?, medicine_id?}`（body 可省略）→ `{ok, command_id}`；只入队，不直接控制硬件 |
-| GET | `/api/device/command?device_id=medbox-01` | 取最老的一条 pending 命令并标记 delivered → `{cmd:"open",id}` 或 `{cmd:"none",id:null}` |
+| GET | `/api/device/command?device_id=medbox-01` | 取最老的一条 pending 命令并标记 delivered。`cmd="open"` 严格返回 `{cmd:"open",id}`（不多带字段）；`cmd="servo"` 额外带 `slot/action/angle`；无命令严格 `{cmd:"none",id:null}` |
 | POST | `/api/device/state` | `{device_id?, lid:"open"|"closed", online?}` → `{ok:true}`；更新 `last_seen`；`closed→open` 记一条 `opened` 事件 |
 | GET | `/api/device/state` | `{ok, device:{id,lid,online,mode,last_seen}}` |
+| POST | `/api/device/servo` | 三仓舵机命令入队：JSON `{slot:1|2|3, action:"open"|"close", angle?:0..180}`。`open` 默认 90°、`close` 默认 0°，显式 `angle` 优先 → `{ok:true, command_id}`；非法 `slot/action/angle` 400。只排队不直接控制硬件（mock 循环不会领走它） |
+| POST | `/api/device/servo_state` | 设备上报舵机状态：JSON `{device_id?, states:[{slot, state:"open"|"closed", angle?}]}`，可只报部分仓（未报的仓不变）；省略 `angle` 时按状态取 90/0。重复 `slot`、越界、非法 `state` 一律 400 → `{ok:true}` |
+| GET | `/api/device/servo_state?device_id=` | 固定返回 1..3 三仓 `items:[{slot,state,angle,updated_at}]`；从未上报的仓为 `closed / 0 / null` |
+| POST | `/api/device/confirm_taken` | 按键确认已服用（**仅单用户**）：JSON `{device_id?, face_id?, user_id?, medicine_id?, request_id?}`。`face_id`/`user_id` 只支持 1（省略即 1；给别的值 400 + 中文说明）。药品选择：显式 `medicine_id`（校验属主，非法 404）→ 当天最早的 pending 到点提醒（用它的 `medicine_id/scheduled_for` 并 ack 该提醒）→ `compute_next_dose` 的下一份 active 药（`scheduled_at=null`）→ 都没有则 404。写一条 `events.type=taken`，返回 `{ok, item, medicine_id, medicine_name, message}`；带 `request_id` 时按 `device_id+request_id` 幂等，重复请求回放首次结果、不重复写事件 |
+| POST | `/api/device/environment` | DHT11 上报：JSON `{device_id?, temp_c, humidity_pct}`（合法范围 -40..80℃ / 0..100%）；超阈值时**只在正常→告警（或首次越界）**写一条 `environment_alerts(kind="alert")`，恢复正常时写一条 `kind="recovered"`，避免每 2 秒刷屏。返回 `{ok, alert, newly_alert, reasons[], thresholds{}, latest{}}` |
+| GET | `/api/device/environment?device_id=&limit=20` | `{ok, latest\|null, thresholds, alerts[]}`；`alerts` 最新在前（`limit` 夹在 1..200），每条含 `kind/temp_c/humidity_pct/reasons[]/message/created_at` |
+| POST | `/api/device/voice_ask` | 语音入口（板子按一下说一句）：multipart 字段 `file`（wav/mp3/m4a/aac/ogg，≤3MB，沿用 ASR 校验）→ `client.asr` → `client.chat` → `client.tts_pcm(reply, 16000)` → 存 `data/audio/tts_*.pcm`，返回 `{ok, text, reply, audio_url, sample_rate:16000, channels:1, sample_format:"s16le"}`；任一步失败按现有约定 502 + `{ok:false,error,raw}`（识别为空 400）。成功后按 `/api/chat` 一致写一问一答两条聊天记录 |
 | POST | `/api/reminders/trigger` | JSON `{medicine_id?}`（body 可省略）；省略时选 `next`，没有则 400；显式 id 不存在 404。成功：`{ok, medicine, text, audio_url}`，同时写一条 `events.type=reminder`；不自动标为已服；TTS 失败返回 502 且不写事件。手动触发不占 `scheduled_reminders`、不影响调度器去重 |
 | POST | `/api/reminders/ack` | P1：JSON `{id:int}`（必填）。`pending → acked` 并写 `acked_at`，返回 200 `{ok:true,id,status:"acked"}`；已是 `acked` 幂等返回 200（不覆盖首次 `acked_at`）；提醒不存在 404 `{ok:false,error:"提醒不存在"}`；缺 `id`/类型错误 422。只改提醒状态，不写 `taken` 事件 |
 | GET | `/api/camera/snapshot.png` | 从 `BOARD_URL/frame.rgb565` 取当前 240×240 RGB565 big-endian 帧（校验 115200 字节）→ **左右翻正**后返回 `image/png`；`Cache-Control: no-store`；板子失败/长度异常返回 502 JSON |
@@ -186,6 +197,22 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 - **音频文件名**：`tts_<日期时间>_<随机>.mp3`，`audio_url` 形如 `/api/audio/tts_20261223_232000_ab12cd34.mp3`；音频文件不自动清理，可手动清空 `data/audio/`。
 - **事件顺序**：`/api/events` 与 `today_events` 均为最新在前；`scheduled_at` 原样保存调用方给的字符串，不参与排序。
 - **`due_reminders`**：仅 `scheduled_reminders.status='pending'` 且 `substr(scheduled_for, 1, 10)` 等于本地今天；按 `scheduled_for, scheduled_time, id` 升序；字段含 `id, medicine_id, name, scheduled_for, scheduled_time, text, audio_url, status, created_at, acked_at`（`name` 取当前药品名，药品已删除时为空串）。昨天的 pending 不会出现在今天首页。
+- **舵机角度**：`open` 不传 `angle` 按 90°、`close` 不传按 0°；显式 `angle` 优先（0..180 整数）。`commands.payload` 存 `{"slot","action","angle"}`；命令 payload 损坏/缺失时按 `slot=1 / close / 0°` 下发，避免板子乱转。
+- **`confirm_taken` 的药品优先级**：显式 `medicine_id`（必须属于当前用药人）→ 当天最早的 pending `scheduled_reminders`（用它记录的 `medicine_id` 与 `scheduled_for`，并同时 ack 这条提醒）→ `compute_next_dose` 的下一份 active 药（`scheduled_at=null`）→ 404。`user_id` 与 `face_id` 目前只支持 1（多用户映射未实现）。
+- **环境告警只在“状态迁移”时落库**：每条读数都会进 `environment_readings`，但 `environment_alerts` 只在“正常→告警（或首次越界）”写 `kind=alert`、在“告警→正常”写 `kind=recovered`；持续越界不会每 2 秒刷一条。`alert` 表示本条读数是否越界，`newly_alert` 表示这次是否新写了 alert 记录。
+- **PCM 音频**：`/api/device/voice_ask` 返回的 `.pcm` 是**裸 16-bit 小端、单声道、16000Hz**（无 WAV 头），文件名 `tts_<日期时间>_<随机>.pcm`；板子可按固定格式直接写 I2S（MAX98357），不需要再解析容器。
+
+### 新增表（三仓舵机 / 环境 / 幂等）
+
+都是 `CREATE TABLE IF NOT EXISTS`，旧库启动时自动补建（`commands` 还会自动 `ALTER TABLE` 补 `payload` 列），不需要手工改库。
+
+| 表 | 关键字段 | 说明 |
+|---|---|---|
+| `commands`（新增列） | `payload TEXT` | 舵机等命令的附加参数 JSON；旧行为 `NULL` |
+| `servo_states` | `device_id, slot, state, angle, updated_at`，主键 `(device_id, slot)` | 三仓舵机最后一次上报的状态；没上报过的仓不落行，接口层补默认值 |
+| `environment_readings` | `device_id, temp_c, humidity_pct, created_at` | 每条温湿度读数（用于 `latest`）；每台设备只保留最近 5000 条，避免 2 秒一条把库撑大（`latest`/告警不受影响） |
+| `environment_alerts` | `device_id, kind(alert/recovered), temp_c, humidity_pct, reasons, created_at` | 只记状态迁移，避免刷屏 |
+| `device_requests` | `device_id, request_id, kind, response, created_at`，唯一键 `(device_id, request_id)` | `confirm_taken` 幂等：重复请求直接回放首次响应 |
 
 ### TokenHub 真实调用路径（已按 `test_tokenhub.py` 实测形状组装）
 
@@ -195,6 +222,7 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 | 识药 | `POST {BASE}/chat/completions` | `model=hy4-flash`、`max_tokens=512`、`temperature=0`；`content=[text, image_url(data:<mime>;base64,...)]`；提示词要求“只返回 JSON、看不清写 null、禁止猜测” | `choices[0].message.content` → 提取/解析 JSON（纯 JSON、markdown 代码块、夹带解释文字均可）；失败返回 `raw` |
 | ASR | `POST {BASE}/tenlai/asrproxy/hy/sentence_recognition` | `model=hy-asr-3.0`、`source_type=1`、`data=<base64>`、`data_len=<原始字节数>`、`voice_encode_format=<扩展名>` | `output.text` |
 | TTS | `POST {BASE}/tenlai/ttsproxy/text_to_voice` | `model=tenlai-tts-v1.0`、`text`、`voice_setting{voice_id,speed:1,volume:0}`、`audio_setting{sample_rate:16000}`、`output_format=mp3` | `data.audio_url` → 用 httpx **不带 Authorization** 下载（防止把 Key 发给临时音频地址）→ 保存到 `data/audio/` |
+| TTS（PCM，给板子） | `POST {BASE}/tenlai/ttsproxy/text_to_voice` | 同上，但 `output_format=pcm`、`audio_setting{sample_rate}`（16000 默认，可选 8000/16000/24000） | `data.audio_url` 下载；也兼容上游直接给 `data.audio` 的 base64 内联 → 保存为 `data/audio/tts_*.pcm`（16-bit/16k/单声道，板子直接喂 I2S） |
 
 - 所有真实 HTTP 用 `httpx`，超时 120s（连接超时 15s）；`video/audio/image` 不写日志；错误信息里的 Key 会被替换为 `***`。
 - 分能力 Key：`TOKENHUB_KEY_LANG / _VISION / _ASR / _TTS`，未配置时回落到 `TOKENHUB_API_KEY`。
@@ -206,12 +234,13 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-- 当前结果：**135 passed**（约 17 秒；含 P1 调度、v0.2 多用药人和 40 个板载摄像头离线用例；仅 Starlette TestClient 的一条“httpx 将被 httpx2 替代”的弃用警告）。
+- 当前结果：**186 passed**（截至本次改动；含 P1 调度、v0.2 多用药人、40 个板载摄像头离线用例、三仓舵机/按键确认/环境阈值/语音入口 47 例、首页三仓与温湿度卡片静态用例 4 例；仅 Starlette TestClient 的一条“httpx 将被 httpx2 替代”的弃用警告）。
 - 测试全部在 `tests/conftest.py` 里强制：`TOKENHUB_MOCK=1`、`MOCK_DEVICE=1`、`SEED_DEMO=0`、`SCHEDULER_ENABLED=0`（单测默认不启动自动调度后台循环）、`TOKENHUB_API_KEY` 用假占位符、清空分能力 Key 变量、`TOKENHUB_BASE_URL` 指向不可达本地端口；每个用例用临时 DB / 音频 / web 目录（`tmp_path`），**不访问外网、不调用真实 TokenHub、不读取 .env 里的真实 Key**。
 - `tests/test_gateway.py` 覆盖：health、药品 CRUD 与校验、dashboard/next/跨天/停用药、seed 规则、vision mock 与文件校验（类型/空/超限/失败带 raw）、TTS + 音频下载 + 文案截断 + 路径穿越防护、ASR mock 与校验、chat、提醒触发（显式/省略/失败）、events 校验/排序/limit、mock 设备 `open → 自动 closed` 全流程、无 mock 的命令队列与状态上报、静态页与 `/api` 优先、错误格式、CORS、占位 Key 不出现在任何响应。
 - `tests/test_board_camera.py` 覆盖：RGB565 big-endian → PNG（含左右翻正）、合成 240×240 帧、坏长度/坏尺寸；`GET /api/camera/snapshot.png` 成功、配置地址、板子超时/非 200/长度异常 502；`POST /api/device/medicine_scan` 走 mock TokenHub、传给 vision 的确为翻正 PNG、不写药品库/events/不存原图、模型失败/板子失败 502；前端预览/按钮静态标记。测试用 `BOARD_URL=http://127.0.0.1:9` 或 monkeypatch，不访问真实板子、真实 TokenHub。
 - `tests/test_units.py` 覆盖：识药文本解析（纯 JSON / ```json / 夹带说明 / null / 数字 / 花括号干扰）、`.env` 解析、环境变量布尔、`compute_next_dose`（同分钟、并列、跨天、停用）、提醒文案、TTS 截断、时间校验；并用 `httpx.MockTransport` **离线**走通 chat / vision / ASR / TTS 的真实 payload 组装、解析、下载、超时、HTTP 错误、Key 脱敏等路径。
 - `tests/test_scheduler.py` 覆盖：`due_medicines` 纯函数、间隔下限/默认值与 `Config.from_env` 的 `SCHEDULER_*` 读取；固定时间下同分钟多药生成、同分钟重复不再调 TTS、ack 后同分钟不重复、第二天可再生成、停用药不提醒；TTS 失败仍生成文本提醒和 `events.reminder` 并记录 warning、重试不重复；`dashboard.due_reminders` 只含今天 pending 且按时间升序、ack 后消失、重复 ack 幂等、404/422；手动 trigger 不占调度时段且 mock 音频可下载；lifespan 后台循环（注入 `08:00:05`、间隔 5s）自动生成 due、mock 音频可下载、ack 后下一轮不重复且 TTS 只调用一次；旧库自动补建新表且数据不丢。
+- `tests/test_device_control.py` 覆盖：舵机入队/领取（含 `open` 默认 90°、`close` 默认 0°、显式 angle 优先、非法 slot/action/angle 400、payload 损坏兜底）；旧 `open` 命令响应严格不变；mock 设备循环不会吞掉舵机命令、且舵机排在前面时仍能领到 `open`；`servo_state` 默认 1..3、部分上报 upsert、重复 slot/越界 400；dashboard 新旧键；`confirm_taken` 显式药/最早的到点提醒（并 ack）/next 药/无药 404/face_id≠1 与 user_id≠1 400/`request_id` 幂等（含药品删除后重放）；环境正常/超温/超湿/仅迁移一次告警/恢复/自定义阈值/范围校验/dashboard；语音入口 mock 全链（WAV → ASR → chat → PCM）、板式无扩展名上传、ASR/chat/TTS 失败 502、识别为空 400、`.pcm` 下载与文件名校验；`tts_pcm` mock 静音与真实 payload（`output_format=pcm`、采样率、base64 内联）；旧库自动补 `commands.payload` 与新表。
 - 测试临时文件优先写系统临时目录；若当前环境系统临时目录不可写，则回退到仓库根 `.tmp/medbox-gateway-tests/`（不写入 `medbox-gateway/` 源码目录）。
 - 调度用例的时间注入：`scheduler.run_due_reminders(..., now=固定时间)`，后台循环用 `Config.from_env(..., scheduler_enabled=True, scheduler_clock=lambda: 固定时间)`；naive 时间按本机本地时区解释。生产不设置 `scheduler_clock`。
 
@@ -244,7 +273,12 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/device/open -ContentTyp
 - **手动“模拟提醒”不占时段**：它只写 `events(type=reminder, scheduled_at=NULL)`；若在计划时间附近既点手动又到点，会看到手动 + 自动两条提醒，这是为了保持 v1 “手动触发不写 scheduled_reminders”的兼容语义。
 - **ASR 时长未校验**：只校验扩展名与 ≤3MB，不解析音频时长；请调用方保证 ≤60s。图片/音频仅按扩展名/content-type 判断类型，不做解码校验。
 - **TokenHub 真实效果依赖账号与模型**：超时/限流/额度不足都会返回 502 + `ok:false`，不自动重试；长文本、复杂标签图的识别准确率需人工复核（`need_confirm` 恒为 true，不做诊断/自动配药/自动剂量）。
-- **mock 数据是固定的**，仅用于联调；TTS mock 是静音 MP3。
+- **mock 数据是固定的**，仅用于联调；TTS mock 是 0.6 秒静音 MP3，PCM mock 是同长度静音（16-bit/16k/单声道）。
+- **舵机只入队，不下发物理确认**：`POST /api/device/servo` 只往 `commands` 写一条 `cmd="servo"`，由板子轮询领走执行；网关无法知道舵机是否真的转到位。`servo_states` 是设备上报值，没上报过的仓是接口层补的占位默认值（`closed / 0° / updated_at=null`），不能当作真实姿态。mock 设备循环**不模拟**舵机动作（只处理 `open`），所以 mock 下舵机命令会留在队列里等人取。
+- **按键确认是单用户**：`confirm_taken` 的 `user_id`/`face_id` 只支持 1，多人映射未实现（给别的值返回 400）。`request_id` 幂等只在同一 `device_id` 下生效，且只保证“同一次请求不会写两条 taken”，不代表真实服药确认。
+- **环境阈值只是数值比较**：读数由设备主动上报（网关不轮询 DHT11）；告警/恢复按“进程内最近一次迁移记录”判断边沿，网关重启后若仍在越界会按首次越界再写一条 `alert`。告警文案仅供提醒，不是医疗诊断。
+- **表增长**：`environment_readings` 每设备只留最近 5000 条（自动裁剪）；`environment_alerts` 只记状态迁移；但 `device_requests`（一条 `request_id` 一行）与 `commands`（舵机命令在没人领取时会一直 pending）不会自动清理，演示量级可忽略，长期跑可手工清表。
+- **PCM 语音未在真板播放验证**：`/api/device/voice_ask` 的 PCM 路径目前只在 `TOKENHUB_MOCK=1` 下用合成静音跑通；真实上游 PCM 响应（`data.audio_url` 下载或 `data.audio` base64 内联）两种形状都做了兼容，但没在 ESP32 + MAX98357 上实测过音质/采样率。
 - **单进程**：mock 设备循环与到点调度器都在 lifespan 中启动，请只用单 worker（默认即是；不要加 `--workers 2+`）。SQLite 适合单机演示，非高并发。
 - **设备在线状态**是上报值：真实设备停止上报不会自动变离线；`GET /api/device/state` 只反映最近一次上报。
 - **无鉴权**：`/api/*`、音频文件、静态页都不需要登录，仅限可信局域网演示；不要暴露公网。`data/audio/` 下的文件知道文件名即可访问。
@@ -252,6 +286,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/device/open -ContentTyp
 - TTS 音频、SQLite 数据不会自动清理；`SAVE_UPLOADS=1` 仅调试时打开，记得清理 `data/uploads/`。
 - `POST /api/chat` 是 P1 增强，不阻塞识药/语音/开盖主链路；模型回答不能作为医疗建议。
 - `/api/tts` 的 100 字符上限按 Python 字符数计算（不是严格意义的“汉字数”）。
-- **ESP32 预览是轮询快照**：网页约每 1.3 秒请求一次，不是连续视频流；板子不在线/换热点时预览与 `medicine_scan` 会 502，先在 `.env` 改 `BOARD_URL` 并确认同热点。当前板子 IP/热点为开发配置，且 `BOARD_URL` 默认值指向本次实测板子 `192.168.43.10:8080`。
+- **ESP32 预览是轮询快照**：网页约每 1.3 秒请求一次，不是连续视频流；板子取帧实测约 1.4–2.8 秒波动，因此网关读取超时已设为 **8 秒**（`BOARD_FETCH_TIMEOUT_SECONDS=8.0`）、前端请求超时 9 秒。板子不在线/换热点时预览与 `medicine_scan` 会 502，先在 `.env` 改 `BOARD_URL` 并确认同热点。当前板子 IP/热点为开发配置，且 `BOARD_URL` 默认值指向本次实测板子 `10.164.233.157:8080`。
+- **2026-12-25 10:15 状态**：IPv4 仍为 `10.164.233.166`，板子 `10.164.233.157`；纯 WiFi 固件回退后预览通过、真实人脸 `sim=0.82` → `POST /api/device/checkin` 200。BLE 已撤出固件并归档到 `s3-face/archive_ble/`。
+- **2026-12-25 手机 App 预览**：`medbox-app` 已新增“查看摄像头（按需打开）”页面，复用同一 `GET /api/camera/snapshot.png`；默认不发请求，进入页面后每张完成再等约 3 秒、离开或后台停止。App 当前版本 **1.2.0+3**、`flutter test` **64 passed**、release APK 已重建（大小/SHA 以 lead 最终报告为准）；**11:00 用户已在真手机验收：手机 App 的摄像头预览可正常打开并显示**（手机与电脑在同一 2.4G 手机热点，App 网关为 `http://10.164.233.166:8000`）。之后板子已取下，网页/手机预览会 502，属于预期。
 - **人脸打卡 ≠ 已服药**：`face_checkins` 与 `events` 分开；`last_face_checkin` 只表示最近一次识别上报，不会自动创建 `taken`。无活体检测，仅演示级身份提醒。
 - **药盒识药仅建议**：`/api/device/medicine_scan` 不自动保存药品/不写用药事件；仅在 240×240 清晰正面时可读，结果必须人工核对。

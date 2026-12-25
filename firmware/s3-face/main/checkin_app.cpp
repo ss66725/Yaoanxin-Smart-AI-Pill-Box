@@ -5,9 +5,9 @@
 #include "human_face_recognition.hpp"
 #include "bsp/esp-bsp.h"
 #include "esp_camera.h"
-#include "ble_service.h"
 #include "checkin_net.hpp"
-#include "link_mode.hpp"
+#include "medbox_board.hpp"
+#include "ui_screen.hpp"
 #include "esp_log.h"
 #include <cstdio>
 #include <cstring>
@@ -62,29 +62,15 @@ static void dump_camera_frame_b64()
 // Keep them ASCII/pinyin: the built-in LVGL font is Montserrat (no Chinese glyphs).
 static const char *name_for_id(int id)
 {
-    static const char *names[] = {"DEMO USER 1", "USER 2", "USER 3", "USER 4", "USER 5"};
+    static const char *names[] = {"TAN BOWEN", "USER 2", "USER 3", "USER 4", "USER 5"};
     if (id >= 1 && id <= 5) {
         return names[id - 1];
     }
     return "USER";
 }
 
-// Reports a recognized face only to the radio stack active in this boot:
-// WiFi -> gateway HTTP POST; BLE -> GATT event notification. Never both.
-static void report_face_event(int id, const char *name, float sim)
-{
-    if (link_mode_current() == LinkMode::Wifi) {
-        checkin_net_report_face(id, name, sim);
-    } else {
-        ble_report_face(id, name, sim);
-    }
-}
-
 WhoCheckinApp::WhoCheckinApp(frame_cap::WhoFrameCap *frame_cap) : WhoRecognitionAppBase(frame_cap)
 {
-    m_lcd_disp = new lcd_disp::WhoFrameLCDDisp("LCDDisp", frame_cap->get_last_node(), 1);
-    WhoApp::add_task(m_lcd_disp);
-
     char db_path[64];
 #if CONFIG_DB_FATFS_FLASH
     snprintf(db_path, sizeof(db_path), "%s/face.db", CONFIG_SPIFLASH_MOUNT_POINT);
@@ -98,16 +84,6 @@ WhoCheckinApp::WhoCheckinApp(frame_cap::WhoFrameCap *frame_cap) : WhoRecognition
     m_recognition->set_detect_model(
         new HumanFaceDetect(static_cast<HumanFaceDetect::model_type_t>(CONFIG_DEFAULT_HUMAN_FACE_DETECT_MODEL), false));
 
-    bsp_display_lock(0);
-    m_label = create_lvgl_label("AI MEDBOX\nFACE CHECK-IN\nSTARTING...", &montserrat_bold_26, {255, 255, 255});
-    lv_obj_set_style_bg_color(m_label, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(m_label, LV_OPA_70, 0);
-    lv_obj_set_style_pad_all(m_label, 6, 0);
-    lv_obj_set_style_text_align(m_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(m_label, 224);
-    lv_obj_align(m_label, LV_ALIGN_TOP_MID, 0, 6);
-    bsp_display_unlock();
-
     auto recognition_task = m_recognition->get_recognition_task();
     recognition_task->set_recognition_result_cb(
         std::bind(&WhoCheckinApp::recognition_result_cb, this, std::placeholders::_1));
@@ -119,7 +95,6 @@ bool WhoCheckinApp::run()
     for (const auto &frame_cap_node : m_frame_cap->get_all_nodes()) {
         ret &= frame_cap_node->run(4096, 2, 0);
     }
-    ret &= m_lcd_disp->run(2560, 2, 0);
     ret &= m_recognition->get_detect_task()->run(3584, 2, 1);
     ret &= m_recognition->get_recognition_task()->run(3584, 2, 1);
 
@@ -148,7 +123,7 @@ void WhoCheckinApp::auto_loop()
 
 void WhoCheckinApp::serial_loop()
 {
-    ESP_LOGI(TAG, "Commands: e=enroll, r=recognize, d=delete last, a=auto on, h=help, w=WiFi mode(reboot), b=BLE mode(reboot)");
+    ESP_LOGI(TAG, "Commands: e=enroll, r=recognize, d=delete last, a=auto on, h=help");
     while (true) {
         int c = getchar();
         if (c == EOF) {
@@ -175,25 +150,51 @@ void WhoCheckinApp::serial_loop()
             ESP_LOGI(TAG, "Auto recognition ON");
             break;
         case 'h':
-            ESP_LOGI(TAG, "e=enroll, r=recognize, d=delete last, a=auto on, s=frame dump, t=test event, i=link status, w=WiFi mode(reboot), b=BLE mode(reboot)");
-            break;
-        case 'w':
-            link_mode_request(LinkMode::Wifi);
-            break;
-        case 'b':
-            link_mode_request(LinkMode::Ble);
+            ESP_LOGI(TAG, "e=enroll r=recognize d=delete a=auto s=frame t=net test i=status");
+            ESP_LOGI(TAG, "1/2/3=servo, k=confirm, v=voice, T=status, B=beep, b=tone, m=loopback, R=record test 5s");
             break;
         case 'i':
-            ESP_LOGI(TAG, "link_mode=%s", link_mode_name(link_mode_current()));
-            if (link_mode_current() == LinkMode::Wifi) {
-                checkin_net_log_status();
-            } else {
-                ble_log_status();
-            }
+            checkin_net_log_status();
+            break;
+        case '1':
+        case '2':
+        case '3':
+            medbox_board_servo_toggle(c - '0');
+            break;
+        case 'k':
+            medbox_board_confirm_taken();
+            break;
+        case 'v':
+            ESP_LOGI(TAG, "voice toggle (same as touch)");
+            medbox_board_voice_touch();
+            break;
+        case 'T':
+            medbox_board_print_status();
+            break;
+        case 'B':
+            medbox_board_beep_alert();
+            break;
+        case 'L':
+            // 录 3 秒再用喇叭原样回放（麦克风+功放自检，不经网关）
+            medbox_board_loopback(3000);
+            break;
+        case 'Q':
+            // 纯音 1kHz 1 秒（只测功放）
+            medbox_board_tone(1000, 1000);
+            break;
+        case 'b':
+            medbox_board_test_tone();
+            break;
+        case 'm':
+            medbox_board_test_loopback();
+            break;
+        case 'R':
+            // 录音自检（仅统计，不播放/AI）
+            medbox_board_record_test();
             break;
         case 't':
-            ESP_LOGI(TAG, "link test event (mode=%s)", link_mode_name(link_mode_current()));
-            report_face_event(1, name_for_id(1), 0.99f);
+            ESP_LOGI(TAG, "network test event");
+            checkin_net_report_face(1, name_for_id(1), 0.99f);
             break;
         case 's':
             set_auto_mode(false);
@@ -218,9 +219,12 @@ void WhoCheckinApp::serial_task(void *arg)
 
 void WhoCheckinApp::show(const std::string &text)
 {
-    bsp_display_lock(0);
-    lv_label_set_text(m_label, text.c_str());
-    bsp_display_unlock();
+    // 屏幕只显示一行文字（240x240 文字 UI，不再全屏刷摄像头帧）。
+    std::string one_line = text;
+    for (char &c : one_line) {
+        if (c == 10 || c == 13) c = ' ';
+    }
+    ui_screen_set_face(one_line.c_str());
 }
 
 void WhoCheckinApp::recognition_result_cb(const std::string &result)
@@ -234,7 +238,7 @@ void WhoCheckinApp::recognition_result_cb(const std::string &result)
         // This is a check-in reminder, not an access-control decision.
         snprintf(buf, sizeof(buf), "CHECK-IN OK\n%s\nID %d  SIM %.2f", name_for_id(id), id, sim);
         show(buf);
-        report_face_event(id, name_for_id(id), sim);
+        checkin_net_report_face(id, name_for_id(id), sim);
     } else if (result == "who?") {
         show("UNKNOWN\nPLEASE ENROLL\n(send e in serial)");
     } else if (std::strstr(result.c_str(), "enrolled")) {

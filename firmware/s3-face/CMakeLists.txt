@@ -1,9 +1,9 @@
-# AI Medbox face check-in (ESP32-S3-CAM N16R8 + OV3660 + optional ST7789 240x240)
-# Set ESP_WHO_DIR to a local Espressif ESP-WHO checkout before building.
+# AI Medbox face check-in (ESP32-S3-CAM N16R8 + OV3660 + ST7789 240x240)
+# ESP-WHO is installed on E: by default; override with ESP_WHO_DIR if needed.
 cmake_minimum_required(VERSION 3.5)
 
 if (NOT DEFINED ENV{ESP_WHO_DIR} OR "$ENV{ESP_WHO_DIR}" STREQUAL "")
-    message(FATAL_ERROR "ESP_WHO_DIR is required: set it to your ESP-WHO checkout directory, e.g. $env:ESP_WHO_DIR='C:/Espressif/esp-who'")
+    set(ESP_WHO_DIR "E:/Espressif/esp-who")
 else()
     set(ESP_WHO_DIR "$ENV{ESP_WHO_DIR}")
 endif()

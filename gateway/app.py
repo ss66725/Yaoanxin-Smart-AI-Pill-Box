@@ -9,6 +9,11 @@
 - 设备：open 入队、command 轮询、state 上报/查询；MOCK_DEVICE=1 时由 mock_device 后台循环模拟开盖
 - 到点自动提醒（P1）：scheduler.py 后台循环按药品 times 生成提醒（TTS + events），
   首页 dashboard.due_reminders 展示，POST /api/reminders/ack 确认/关闭；旧的手动触发接口保持兼容
+- 三仓舵机（左/中/右独立）：POST /api/device/servo 入队（commands.cmd="servo" + payload），
+  GET /api/device/command 下发，POST/GET /api/device/servo_state 上报/查询舵机状态
+- 按键确认已服用（单用户）：POST /api/device/confirm_taken，request_id 幂等，来自到点提醒时自动 ack
+- DHT11 环境：POST/GET /api/device/environment，超阈值只在状态迁移时写 environment_alerts
+- 语音入口：POST /api/device/voice_ask（ASR → chat → PCM TTS），PCM 给 ESP32 MAX98357 直接 I2S 播放
 - 静态 Web：web/index.html 存在时 GET / 返回它；/api/* 始终优先
 - 错误统一为 {"ok": false, "error": "..."}；任何 TokenHub 失败都不会以未捕获异常抛给 App
 
@@ -18,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import struct
@@ -47,19 +53,40 @@ BASE_DIR = Path(__file__).resolve().parent
 VERSION = "0.2.0"
 DEVICE_ID_DEFAULT = "medbox-01"
 DEFAULT_USER_ID = db.DEFAULT_USER_ID
-DEFAULT_BOARD_URL = "http://192.168.43.10:8080"  # ESP32-S3 板载 HTTP 服务，可用 BOARD_URL 覆盖
+DEFAULT_BOARD_URL = "http://10.164.233.157:8080"  # ESP32-S3 板载 HTTP 服务，可用 BOARD_URL 覆盖
 BOARD_FRAME_PATH = "/frame.rgb565"
-BOARD_FETCH_TIMEOUT_SECONDS = 4.0
+BOARD_FETCH_TIMEOUT_SECONDS = 8.0
 CAMERA_WIDTH = 240
 CAMERA_HEIGHT = 240
 FRAME_RGB565_BYTES = CAMERA_WIDTH * CAMERA_HEIGHT * 2  # 115200 字节，无文件头
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 TTS_MAX_CHARS = 100          # TTS 文本上限（字符数），超出截断
+TTS_PCM_SAMPLE_RATE = 16000  # 板子 MAX98357 走 16kHz / 16-bit / 单声道
+TTS_PCM_CHANNELS = 1
+TTS_PCM_SAMPLE_FORMAT = "s16le"
 VISION_MAX_BYTES = 8 * 1024 * 1024
 ASR_MAX_BYTES = 3 * 1024 * 1024
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
-AUDIO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.mp3$")
+AUDIO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.(mp3|pcm)$")
+AUDIO_MEDIA_TYPES = {"mp3": "audio/mpeg", "pcm": "audio/L16"}
+DEVICE_ID_MAX_LEN = 64
+REQUEST_ID_MAX_LEN = 64
+
+# 三仓舵机（1=左 / 2=中 / 3=右）
+SERVO_SLOTS = db.SERVO_SLOTS
+SERVO_OPEN_DEFAULT_ANGLE = 90
+SERVO_CLOSE_DEFAULT_ANGLE = 0
+SERVO_ANGLE_MIN = 0
+SERVO_ANGLE_MAX = 180
+
+# DHT11 读数的物理合法范围（阈值本身另见 Config.env_*）
+ENV_TEMP_MIN = -40.0
+ENV_TEMP_MAX = 80.0
+ENV_HUMIDITY_MIN = 0.0
+ENV_HUMIDITY_MAX = 100.0
+ENV_ALERTS_DEFAULT_LIMIT = 20
+ENV_ALERTS_DASHBOARD_LIMIT = 5
 
 VISION_MIME_BY_EXT = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 VISION_EXT_BY_MIME = {
@@ -94,20 +121,43 @@ logger = logging.getLogger("medbox.gateway")
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
+def _to_float(value: Any, default: float) -> float:
+    """转 float；非法值/NaN/Inf 一律回落到默认值（避免阈值比较出现意外）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return number
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
         return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return default
+    return _to_float(raw, default)
 
 
 def normalize_board_url(value: Any) -> str:
     """规整板子地址：去空白、去末尾斜杠；空值回落到默认地址。"""
     text = str(value or "").strip().rstrip("/")
     return text or DEFAULT_BOARD_URL
+
+
+BOARD_ROTATE_DEG = 90  # 摄像头侧装，默认顺时针 90° 转正
+BOARD_ROTATE_ALLOWED = (0, 90, 180, 270)
+
+
+def normalize_board_rotate(value: Any) -> int:
+    """BOARD_ROTATE 只接受 0/90/180/270；非法/空值回落默认 90（不抛异常，网关必须能起）。"""
+    if value in (None, ""):
+        return BOARD_ROTATE_DEG
+    try:
+        deg = int(str(value).strip())
+    except (TypeError, ValueError):
+        return BOARD_ROTATE_DEG
+    return deg if deg in BOARD_ROTATE_ALLOWED else BOARD_ROTATE_DEG
 
 
 def board_frame_url(base_url: str) -> str:
@@ -129,9 +179,15 @@ class Config:
     save_uploads: bool = False        # SAVE_UPLOADS（调试用，保存识药/ASR 上传原件）
     device_id: str = DEVICE_ID_DEFAULT
     board_url: str = DEFAULT_BOARD_URL  # BOARD_URL：ESP32 板载画面服务地址
+    board_rotate: int = BOARD_ROTATE_DEG  # BOARD_ROTATE：顺时针旋转角度（0/90/180/270）
     scheduler_enabled: bool = True    # SCHEDULER_ENABLED，默认 1（自动到点提醒）
     scheduler_interval_seconds: float = 15.0  # SCHEDULER_INTERVAL_SECONDS，最小 5
     scheduler_clock: Optional[Callable[[], datetime]] = None  # 仅测试注入时间；None=真实本地时间
+    # DHT11 环境阈值（ENV_TEMP_MIN_C / ENV_TEMP_MAX_C / ENV_HUMIDITY_MIN_PCT / ENV_HUMIDITY_MAX_PCT）
+    env_temp_min_c: float = 2.0
+    env_temp_max_c: float = 30.0
+    env_humidity_min_pct: float = 20.0
+    env_humidity_max_pct: float = 70.0
     tokenhub: TokenHubConfig = field(default_factory=TokenHubConfig)
 
     def __post_init__(self) -> None:
@@ -153,6 +209,18 @@ class Config:
         self.board_url = normalize_board_url(self.board_url)
         self.scheduler_enabled = bool(self.scheduler_enabled)
         self.scheduler_interval_seconds = scheduler.clamp_interval_seconds(self.scheduler_interval_seconds)
+        self.env_temp_min_c = _to_float(self.env_temp_min_c, 2.0)
+        self.env_temp_max_c = _to_float(self.env_temp_max_c, 30.0)
+        self.env_humidity_min_pct = _to_float(self.env_humidity_min_pct, 20.0)
+        self.env_humidity_max_pct = _to_float(self.env_humidity_max_pct, 70.0)
+        # 上下限写反了就对调：宁可跑起来给出合理判断，也不要让每个读数都报警。
+        if self.env_temp_min_c > self.env_temp_max_c:
+            self.env_temp_min_c, self.env_temp_max_c = self.env_temp_max_c, self.env_temp_min_c
+        if self.env_humidity_min_pct > self.env_humidity_max_pct:
+            self.env_humidity_min_pct, self.env_humidity_max_pct = (
+                self.env_humidity_max_pct,
+                self.env_humidity_min_pct,
+            )
 
     @property
     def tokenhub_mock(self) -> bool:
@@ -182,8 +250,13 @@ class Config:
             save_uploads=env_bool("SAVE_UPLOADS", False),
             device_id=(os.environ.get("DEVICE_ID") or DEVICE_ID_DEFAULT).strip() or DEVICE_ID_DEFAULT,
             board_url=normalize_board_url(os.environ.get("BOARD_URL")),
+            board_rotate=normalize_board_rotate(os.environ.get("BOARD_ROTATE")),
             scheduler_enabled=env_bool("SCHEDULER_ENABLED", True),
             scheduler_interval_seconds=_env_float("SCHEDULER_INTERVAL_SECONDS", 15.0),
+            env_temp_min_c=_env_float("ENV_TEMP_MIN_C", 2.0),
+            env_temp_max_c=_env_float("ENV_TEMP_MAX_C", 30.0),
+            env_humidity_min_pct=_env_float("ENV_HUMIDITY_MIN_PCT", 20.0),
+            env_humidity_max_pct=_env_float("ENV_HUMIDITY_MAX_PCT", 70.0),
             tokenhub=TokenHubConfig.from_env(mock=tokenhub_mock),
         )
         for key, value in overrides.items():
@@ -282,7 +355,7 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", checksum)
 
 
-def rgb565be_to_png(raw: bytes, width: int = CAMERA_WIDTH, height: int = CAMERA_HEIGHT, *, flip_horizontal: bool = False) -> bytes:
+def rgb565be_to_png(raw: bytes, width: int = CAMERA_WIDTH, height: int = CAMERA_HEIGHT, *, flip_horizontal: bool = False, rotate: int = 0) -> bytes:
     """把 big-endian RGB565 原始像素（每像素 2 字节、无文件头）编码为 8-bit RGB PNG。
 
     - 像素布局：高字节在前；R=高 5 位，G=中间 6 位，B=低 5 位。
@@ -291,6 +364,7 @@ def rgb565be_to_png(raw: bytes, width: int = CAMERA_WIDTH, height: int = CAMERA_
     - PNG 结构：签名 + IHDR（真彩色 RGB、8 bit、无隔行）+ IDAT（zlib，每行 filter=0）+ IEND。
     - 长度必须恰好是 width*height*2，否则抛 ValueError（接口层转 502）。
     - flip_horizontal=True 时左右镜像（板载 OV3660 原始帧的文字是镜像的；预览/识药前翻正）。
+    - rotate 为顺时针角度（0/90/180/270）：摄像头侧装，默认 90° 转正；90/270 时输出宽高互换。
     """
     width, height = int(width), int(height)
     if width <= 0 or height <= 0:
@@ -303,14 +377,28 @@ def rgb565be_to_png(raw: bytes, width: int = CAMERA_WIDTH, height: int = CAMERA_
     if len(data) != expected:
         raise ValueError(f"RGB565 帧长度不对：期望 {expected} 字节，收到 {len(data)} 字节")
 
-    scanlines = bytearray(height * (1 + width * 3))
+    rot = int(rotate) % 360
+    if rot not in (0, 90, 180, 270):
+        raise ValueError(f"rotate 只能是 0/90/180/270，收到 {rotate}")
+    out_w, out_h = (height, width) if rot in (90, 270) else (width, height)
+
+    scanlines = bytearray(out_h * (1 + out_w * 3))
     pos = 0
-    for y in range(height):
+    for y in range(out_h):
         scanlines[pos] = 0  # 每行 PNG filter type 0（None）
         pos += 1
-        for x in range(width):
-            src_x = (width - 1 - x) if flip_horizontal else x
-            src = (y * width + src_x) * 2
+        for x in range(out_w):
+            if rot == 90:
+                sx, sy = y, height - 1 - x
+            elif rot == 180:
+                sx, sy = width - 1 - x, height - 1 - y
+            elif rot == 270:
+                sx, sy = width - 1 - y, x
+            else:
+                sx, sy = x, y
+            if flip_horizontal:
+                sx = width - 1 - sx
+            src = (sy * width + sx) * 2
             hi = data[src]
             lo = data[src + 1]
             r5 = hi >> 3
@@ -321,7 +409,7 @@ def rgb565be_to_png(raw: bytes, width: int = CAMERA_WIDTH, height: int = CAMERA_
             scanlines[pos + 2] = (b5 << 3) | (b5 >> 2)
             pos += 3
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # RGB, 8bit, deflate, filter 0, 无隔行
+    ihdr = struct.pack(">IIBBBBB", out_w, out_h, 8, 2, 0, 0, 0)  # RGB, 8bit, deflate, filter 0, 无隔行
     return (
         PNG_SIGNATURE
         + _png_chunk(b"IHDR", ihdr)
@@ -377,6 +465,41 @@ class FaceCheckinIn(BaseModel):
     face_id: int
     name: str = ""
     similarity: float = 0.0
+
+
+class ServoIn(BaseModel):
+    """三仓舵机命令：slot 1=左 / 2=中 / 3=右。"""
+
+    slot: int
+    action: str = ""
+    angle: Optional[int] = None
+
+
+class ServoStateItemIn(BaseModel):
+    slot: int
+    state: str = ""
+    angle: Optional[int] = None
+
+
+class ServoStateIn(BaseModel):
+    device_id: Optional[str] = None
+    states: Optional[list[ServoStateItemIn]] = None
+
+
+class ConfirmTakenIn(BaseModel):
+    """按键确认已服用（单用户；所有字段都可省略）。"""
+
+    device_id: Optional[str] = None
+    face_id: Optional[int] = None
+    user_id: Optional[int] = None
+    medicine_id: Optional[int] = None
+    request_id: Optional[str] = None
+
+
+class EnvironmentIn(BaseModel):
+    device_id: Optional[str] = None
+    temp_c: Optional[float] = None
+    humidity_pct: Optional[float] = None
 
 
 class TriggerIn(BaseModel):
@@ -567,6 +690,101 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="用药人不存在")
         return uid
 
+    def resolve_device_id(raw: Optional[str]) -> str:
+        """设备编号：缺省用配置里的 DEVICE_ID；过长直接 400。"""
+        target = (raw or "").strip() or cfg.device_id
+        if len(target) > DEVICE_ID_MAX_LEN:
+            raise HTTPException(status_code=400, detail="device_id 过长")
+        return target
+
+    def servo_state_items(device_id: str) -> list[dict]:
+        """固定返回 1..3 三仓；没上报过的仓用 closed / 0° / updated_at=null。"""
+        stored = db.list_servo_states(cfg.db_path, device_id)
+        items: list[dict] = []
+        for slot in SERVO_SLOTS:
+            row = stored.get(slot)
+            if row is None:
+                items.append(
+                    {
+                        "slot": slot,
+                        "state": "closed",
+                        "angle": SERVO_CLOSE_DEFAULT_ANGLE,
+                        "updated_at": None,
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "slot": slot,
+                        "state": row["state"],
+                        "angle": int(row["angle"]),
+                        "updated_at": row["updated_at"],
+                    }
+                )
+        return items
+
+    def servo_command_view(payload: Any) -> dict:
+        """舵机命令 payload 兜底：字段缺失/损坏时按“合盖 0°”下发，避免板子乱转。"""
+        data = payload if isinstance(payload, dict) else {}
+        slot = data.get("slot")
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot not in SERVO_SLOTS:
+            slot = SERVO_SLOTS[0]
+        action = data.get("action")
+        if action not in ("open", "close"):
+            action = "close"
+        angle = data.get("angle")
+        if (
+            isinstance(angle, bool)
+            or not isinstance(angle, int)
+            or not (SERVO_ANGLE_MIN <= angle <= SERVO_ANGLE_MAX)
+        ):
+            angle = SERVO_OPEN_DEFAULT_ANGLE if action == "open" else SERVO_CLOSE_DEFAULT_ANGLE
+        return {"slot": int(slot), "action": action, "angle": int(angle)}
+
+    def resolve_servo_angle(action: str, angle: Optional[int]) -> int:
+        """显式 angle 优先；省略时 open=90、close=0。非法角度 400。"""
+        if angle is None:
+            return SERVO_OPEN_DEFAULT_ANGLE if action == "open" else SERVO_CLOSE_DEFAULT_ANGLE
+        if isinstance(angle, bool) or not isinstance(angle, int):
+            raise HTTPException(status_code=400, detail="angle 必须是 0~180 的整数")
+        if not (SERVO_ANGLE_MIN <= angle <= SERVO_ANGLE_MAX):
+            raise HTTPException(
+                status_code=400,
+                detail=f"angle 必须在 {SERVO_ANGLE_MIN}~{SERVO_ANGLE_MAX} 之间，收到：{angle}",
+            )
+        return int(angle)
+
+    def env_thresholds() -> dict:
+        return {
+            "temp_min_c": float(cfg.env_temp_min_c),
+            "temp_max_c": float(cfg.env_temp_max_c),
+            "humidity_min_pct": float(cfg.env_humidity_min_pct),
+            "humidity_max_pct": float(cfg.env_humidity_max_pct),
+        }
+
+    def env_reasons(temp_c: float, humidity_pct: float) -> list[str]:
+        """按阈值给出中文原因列表；空列表表示正常。"""
+        reasons: list[str] = []
+        if temp_c < cfg.env_temp_min_c:
+            reasons.append(f"温度偏低：{temp_c:g}℃ < {cfg.env_temp_min_c:g}℃")
+        elif temp_c > cfg.env_temp_max_c:
+            reasons.append(f"温度偏高：{temp_c:g}℃ > {cfg.env_temp_max_c:g}℃")
+        if humidity_pct < cfg.env_humidity_min_pct:
+            reasons.append(f"湿度偏低：{humidity_pct:g}% < {cfg.env_humidity_min_pct:g}%")
+        elif humidity_pct > cfg.env_humidity_max_pct:
+            reasons.append(f"湿度偏高：{humidity_pct:g}% > {cfg.env_humidity_max_pct:g}%")
+        return reasons
+
+    def env_latest_view(device_id: str) -> Optional[dict]:
+        reading = db.get_latest_environment_reading(cfg.db_path, device_id)
+        if reading is None:
+            return None
+        return {
+            "temp_c": reading["temp_c"],
+            "humidity_pct": reading["humidity_pct"],
+            "created_at": reading["created_at"],
+        }
+
     def user_summary(user_id: int, days: int = 7) -> dict:
         """确定性统计；不调用 LLM、不做诊断。"""
         bounded = max(1, min(int(days), 90))
@@ -673,6 +891,33 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(status_code=500, detail="TTS 音频保存失败，请检查磁盘空间/权限")
         return f"/api/audio/{filename}"
 
+    def store_tts_pcm(audio: bytes) -> str:
+        """保存 PCM 音频到 data/audio/tts_<id>.pcm，返回相对 URL。"""
+        filename = f"tts_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}.pcm"
+        try:
+            cfg.audio_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.audio_dir / filename).write_bytes(audio)
+        except OSError:
+            logger.error("TTS PCM 写入失败（%d 字节）", len(audio))
+            raise HTTPException(status_code=500, detail="TTS 音频保存失败，请检查磁盘空间/权限")
+        return f"/api/audio/{filename}"
+
+    def read_asr_upload(file: UploadFile) -> tuple[bytes, str]:
+        """ASR 入参校验（格式 / 非空 / 3MB）；/api/asr 与 /api/device/voice_ask 共用。"""
+        ext = upload_ext(file)
+        if ext not in ASR_EXTENSIONS:
+            ext = ASR_EXT_BY_MIME.get((file.content_type or "").lower(), "")
+        if ext not in ASR_EXTENSIONS:
+            with suppress(Exception):
+                file.file.close()
+            raise HTTPException(status_code=400, detail="仅支持 wav / mp3 / m4a / aac / ogg 音频")
+        data = read_upload(file, ASR_MAX_BYTES)
+        if not data:
+            raise HTTPException(status_code=400, detail="上传的音频为空")
+        if len(data) > ASR_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="音频超过 3MB 限制")
+        return data, ext
+
     def synthesize(text: str, voice_id: Optional[int] = None) -> str:
         """调 TTS 并落盘；失败抛 502（message 里不含 key）。返回本地 audio_url。"""
         result = client.tts(text, voice_id)
@@ -704,7 +949,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 detail=f"读取板子画面失败：帧长度应为 {FRAME_RGB565_BYTES} 字节，实际收到 {len(raw)} 字节",
             )
         try:
-            return rgb565be_to_png(raw, flip_horizontal=True)
+            return rgb565be_to_png(raw, flip_horizontal=True, rotate=cfg.board_rotate)
         except ValueError as exc:
             logger.warning("板子画面转换 PNG 失败：%s", exc)
             raise HTTPException(status_code=502, detail="读取板子画面失败：RGB565 帧无法转换为图片")
@@ -844,6 +1089,10 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         uid = resolve_user_id(user_id)
         medicines = db.list_medicines(cfg.db_path, uid)
         today = datetime.now().astimezone().date().isoformat()
+        env_latest = env_latest_view(cfg.device_id)
+        env_reasons_now = (
+            env_reasons(env_latest["temp_c"], env_latest["humidity_pct"]) if env_latest is not None else []
+        )
         return {
             "ok": True,
             "device": current_device(),
@@ -853,6 +1102,26 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             "due_reminders": db.list_due_reminders(cfg.db_path, today, user_id=uid),
             "last_face_checkin": db.get_last_face_checkin(cfg.db_path, cfg.device_id),
             "face_checkins": db.list_face_checkins(cfg.db_path, limit=5, device_id=cfg.device_id),
+            # 三仓舵机状态（固定 1..3）；旧键一个都不删
+            "servo_states": servo_state_items(cfg.device_id),
+            # 设备还没上报过环境数据时 environment 为 null，避免页面显示假的温湿度；
+            # 有数据时同时给扁平字段（web/app.js 读这个）和 latest/thresholds（接口调用方读这个）
+            "environment": (
+                None
+                if env_latest is None
+                else {
+                    "temp_c": env_latest["temp_c"],
+                    "humidity_pct": env_latest["humidity_pct"],
+                    "updated_at": env_latest["created_at"],
+                    "alert": bool(env_reasons_now),
+                    "reasons": env_reasons_now,
+                    "latest": env_latest,
+                    "thresholds": env_thresholds(),
+                }
+            ),
+            "environment_alerts": db.list_environment_alerts(
+                cfg.db_path, limit=ENV_ALERTS_DASHBOARD_LIMIT, device_id=cfg.device_id
+            ),
         }
 
     # ---- 3. 视觉识药 ---------------------------------------------------------
@@ -920,29 +1189,68 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="非法音频文件名")
         if not path.is_file():
             raise HTTPException(status_code=404, detail="音频不存在")
-        return FileResponse(path, media_type="audio/mpeg")
+        ext = os.path.splitext(filename)[1].lower().lstrip(".")
+        # .pcm 是裸 16-bit 单声道数据（s16le），用 audio/L16；客户端按扩展名解析采样率
+        media_type = AUDIO_MEDIA_TYPES.get(ext, "audio/mpeg")
+        return FileResponse(path, media_type=media_type)
 
     # ---- 5. ASR --------------------------------------------------------------
     @app.post("/api/asr")
     def speech_to_text(file: UploadFile = File(...)):
-        ext = upload_ext(file)
-        if ext not in ASR_EXTENSIONS:
-            ext = ASR_EXT_BY_MIME.get((file.content_type or "").lower(), "")
-        if ext not in ASR_EXTENSIONS:
-            with suppress(Exception):
-                file.file.close()
-            raise HTTPException(status_code=400, detail="仅支持 wav / mp3 / m4a / aac / ogg 音频")
-        data = read_upload(file, ASR_MAX_BYTES)
-        if not data:
-            raise HTTPException(status_code=400, detail="上传的音频为空")
-        if len(data) > ASR_MAX_BYTES:
-            raise HTTPException(status_code=413, detail="音频超过 3MB 限制")
+        data, ext = read_asr_upload(file)
         save_upload_for_debug("asr", ext, data)
 
         result = client.asr(data, ext)
         if not result.get("ok"):
             raise HTTPException(status_code=502, detail="ASR 调用失败：" + str(result.get("error") or "未知错误"))
         return {"ok": True, "text": result.get("text", "")}
+
+    # ---- 5b. 语音入口（板子按一下说一句话：ASR → chat → PCM TTS） -----------------
+    @app.post("/api/device/voice_ask")
+    def device_voice_ask(file: UploadFile = File(...)):
+        """板子发 WAV → 识别 → 对话 → 合成 PCM，返回可直接下载播放的 .pcm 地址。
+
+        失败沿用现有约定：502 + {"ok": false, "error": ..., "raw": ""}（raw 便于人工核对）。
+        """
+        data, ext = read_asr_upload(file)
+        save_upload_for_debug("voice_ask", ext, data)
+
+        def voice_error(status_code: int, message: str) -> JSONResponse:
+            return JSONResponse(status_code=status_code, content={"ok": False, "error": message, "raw": ""})
+
+        asr_result = client.asr(data, ext)
+        if not asr_result.get("ok"):
+            return voice_error(502, "ASR 调用失败：" + str(asr_result.get("error") or "未知错误"))
+        text = str(asr_result.get("text") or "").strip()
+        if not text:
+            return voice_error(400, "没有识别到语音内容，请靠近麦克风再说一次")
+        if len(text) > 2000:
+            return voice_error(400, "识别文本过长（最多 2000 字）")
+
+        chat_result = client.chat(text)
+        if not chat_result.get("ok"):
+            return voice_error(502, "对话调用失败：" + str(chat_result.get("error") or "未知错误"))
+        reply = str(chat_result.get("reply") or "")
+
+        # 上板播放的文本同样规整/截断到 100 字，避免一次合成过长卡住板子
+        speak_text = normalize_tts_text(reply) or "抱歉，我没有听清，请再说一次。"
+        tts_result = client.tts_pcm(speak_text, cfg.tokenhub.tts_voice_id, TTS_PCM_SAMPLE_RATE)
+        if not tts_result.get("ok") or not tts_result.get("audio"):
+            return voice_error(502, "TTS 调用失败：" + str(tts_result.get("error") or "未返回音频"))
+        audio_url = store_tts_pcm(tts_result["audio"])
+
+        # 与 POST /api/chat 一致：一问一答各存一条聊天记录（只在整条链路成功时保存）
+        db.add_chat_message(cfg.db_path, user_id=DEFAULT_USER_ID, role="user", content=text)
+        db.add_chat_message(cfg.db_path, user_id=DEFAULT_USER_ID, role="assistant", content=reply)
+        return {
+            "ok": True,
+            "text": text,
+            "reply": reply,
+            "audio_url": audio_url,
+            "sample_rate": TTS_PCM_SAMPLE_RATE,
+            "channels": TTS_PCM_CHANNELS,
+            "sample_format": TTS_PCM_SAMPLE_FORMAT,
+        }
 
     # ---- 6. 对话（P1） --------------------------------------------------------
     @app.get("/api/chat/messages")
@@ -1005,7 +1313,71 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         command = db.claim_next_command(cfg.db_path, target)
         if command is None:
             return {"cmd": "none", "id": None}
+        if command.get("cmd") == "servo":
+            # 舵机命令额外带 slot/action/angle；旧 open 的响应保持严格不变
+            return {"cmd": "servo", "id": command["id"], **servo_command_view(command.get("payload"))}
         return {"cmd": command["cmd"], "id": command["id"]}
+
+    @app.post("/api/device/servo")
+    def device_servo(payload: ServoIn):
+        """三仓舵机命令入队；只排队，不直接控制硬件（由板子轮询领取）。"""
+        if isinstance(payload.slot, bool) or payload.slot not in SERVO_SLOTS:
+            raise HTTPException(status_code=400, detail="slot 只能是 1 / 2 / 3（左 / 中 / 右）")
+        action = (payload.action or "").strip().lower()
+        if action not in ("open", "close"):
+            raise HTTPException(status_code=400, detail="action 只能是 open 或 close")
+        angle = resolve_servo_angle(action, payload.angle)
+        command = db.add_command(
+            cfg.db_path,
+            device_id=cfg.device_id,
+            user_id=DEFAULT_USER_ID,
+            cmd="servo",
+            reason=f"servo:{payload.slot}:{action}",
+            payload={"slot": int(payload.slot), "action": action, "angle": int(angle)},
+        )
+        return {"ok": True, "command_id": command["id"]}
+
+    @app.post("/api/device/servo_state")
+    def device_servo_state(payload: ServoStateIn):
+        """设备上报舵机状态；可只报其中几个仓（未上报的仓保持不变）。"""
+        device_id = resolve_device_id(payload.device_id)
+        states = payload.states or []
+        if not states:
+            raise HTTPException(status_code=400, detail="states 不能为空")
+        seen: set[int] = set()
+        rows: list[tuple[int, str, int]] = []
+        for item in states:
+            slot = item.slot
+            if isinstance(slot, bool) or slot not in SERVO_SLOTS:
+                raise HTTPException(status_code=400, detail=f"slot 只能是 1 / 2 / 3，收到：{slot}")
+            if slot in seen:
+                raise HTTPException(status_code=400, detail=f"slot 重复：{slot}")
+            seen.add(slot)
+            state = (item.state or "").strip().lower()
+            if state not in ("open", "closed"):
+                raise HTTPException(status_code=400, detail="state 只能是 open 或 closed")
+            if item.angle is None:
+                angle = SERVO_OPEN_DEFAULT_ANGLE if state == "open" else SERVO_CLOSE_DEFAULT_ANGLE
+            elif (
+                isinstance(item.angle, bool)
+                or not isinstance(item.angle, int)
+                or not (SERVO_ANGLE_MIN <= item.angle <= SERVO_ANGLE_MAX)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"angle 必须在 {SERVO_ANGLE_MIN}~{SERVO_ANGLE_MAX} 之间，收到：{item.angle}",
+                )
+            else:
+                angle = int(item.angle)
+            rows.append((int(slot), state, angle))
+        for slot, state, angle in rows:
+            db.upsert_servo_state(cfg.db_path, device_id=device_id, slot=slot, state=state, angle=angle)
+        return {"ok": True}
+
+    @app.get("/api/device/servo_state")
+    def device_servo_state_get(device_id: Optional[str] = Query(default=None)):
+        target = resolve_device_id(device_id)
+        return {"ok": True, "items": servo_state_items(target)}
 
     @app.post("/api/device/state")
     def device_state(payload: StateIn):
@@ -1058,6 +1430,145 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         if target is not None and len(target) > 64:
             raise HTTPException(status_code=400, detail="device_id 过长")
         return {"ok": True, "items": db.list_face_checkins(cfg.db_path, limit=bounded, device_id=target)}
+
+    # ---- 7b-2. 按键确认已服用（单用户；request_id 幂等） -------------------------
+    @app.post("/api/device/confirm_taken")
+    def device_confirm_taken(payload: ConfirmTakenIn):
+        """按下“已服用”按钮：写一条 taken 事件；来源是到点提醒时顺手 ack 掉它。
+
+        药品选择优先级：显式 medicine_id → 当天最早的 pending 到点提醒 → compute_next_dose 的下一份药。
+        """
+        if payload.face_id is not None and int(payload.face_id) != DEFAULT_USER_ID:
+            raise HTTPException(status_code=400, detail="当前仅支持单用户 face_id=1，多用户映射待实现")
+        uid = DEFAULT_USER_ID if payload.user_id is None else int(payload.user_id)
+        if uid != DEFAULT_USER_ID:
+            raise HTTPException(status_code=400, detail="当前仅支持单用户 user_id=1，多用户映射待实现")
+        device_id = resolve_device_id(payload.device_id)
+        request_id = (payload.request_id or "").strip() or None
+        if request_id is not None and len(request_id) > REQUEST_ID_MAX_LEN:
+            raise HTTPException(status_code=400, detail="request_id 过长（最多 64 字符）")
+        # 幂等优先：同一 request_id 再来一次，先回放首次结果（不重新挑药、不重复写事件）
+        if request_id is not None:
+            cached = db.get_device_request(cfg.db_path, device_id, request_id)
+            if cached is not None:
+                return cached
+
+        scheduled_at: Optional[str] = None
+        reminder_id: Optional[int] = None
+        if payload.medicine_id is not None:
+            medicine = db.get_medicine(cfg.db_path, int(payload.medicine_id), user_id=uid)
+            if medicine is None:
+                raise HTTPException(status_code=404, detail="药品不存在或不属于当前用药人")
+            medicine_id: int = int(medicine["id"])
+            medicine_name = str(medicine.get("name") or "")
+        else:
+            today = datetime.now().astimezone().date().isoformat()
+            due = db.list_due_reminders(cfg.db_path, today, user_id=uid)
+            if due:
+                reminder = due[0]
+                medicine_id = int(reminder["medicine_id"])
+                medicine_name = str(reminder.get("name") or "")
+                scheduled_at = str(reminder.get("scheduled_for") or "") or None
+                reminder_id = int(reminder["id"])
+            else:
+                nxt = compute_next_dose(db.list_medicines(cfg.db_path, uid))
+                if nxt is None or nxt.get("medicine_id") is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="没有可确认的药品：请先添加启用的药品和服药时间",
+                    )
+                medicine_id = int(nxt["medicine_id"])
+                medicine_name = str(nxt.get("name") or "")
+
+        response, _duplicate = db.confirm_taken_once(
+            cfg.db_path,
+            device_id=device_id,
+            user_id=uid,
+            medicine_id=medicine_id,
+            medicine_name=medicine_name,
+            scheduled_at=scheduled_at,
+            reminder_id=reminder_id,
+            request_id=request_id,
+        )
+        return response
+
+    # ---- 7b-3. DHT11 环境（温湿度 + 阈值告警状态迁移） ---------------------------
+    @app.post("/api/device/environment")
+    def device_environment(payload: EnvironmentIn):
+        if payload.temp_c is None:
+            raise HTTPException(status_code=400, detail="temp_c 不能为空")
+        if payload.humidity_pct is None:
+            raise HTTPException(status_code=400, detail="humidity_pct 不能为空")
+        temp_c = float(payload.temp_c)
+        humidity_pct = float(payload.humidity_pct)
+        if not (ENV_TEMP_MIN <= temp_c <= ENV_TEMP_MAX):
+            raise HTTPException(
+                status_code=400,
+                detail=f"temp_c 必须在 {ENV_TEMP_MIN:g}~{ENV_TEMP_MAX:g}℃ 之间，收到：{temp_c:g}",
+            )
+        if not (ENV_HUMIDITY_MIN <= humidity_pct <= ENV_HUMIDITY_MAX):
+            raise HTTPException(
+                status_code=400,
+                detail=f"humidity_pct 必须在 {ENV_HUMIDITY_MIN:g}~{ENV_HUMIDITY_MAX:g}% 之间，收到：{humidity_pct:g}",
+            )
+        device_id = resolve_device_id(payload.device_id)
+        reading = db.add_environment_reading(
+            cfg.db_path,
+            device_id=device_id,
+            temp_c=temp_c,
+            humidity_pct=humidity_pct,
+        )
+        reasons = env_reasons(temp_c, humidity_pct)
+        last = db.get_last_environment_alert(cfg.db_path, device_id)
+        was_alerting = bool(last and last.get("kind") == "alert")
+        newly_alert = False
+        if reasons and not was_alerting:
+            # 只在“正常 → 告警”或首次越界时写一条，避免每 2 秒刷屏
+            db.add_environment_alert(
+                cfg.db_path,
+                device_id=device_id,
+                kind="alert",
+                temp_c=temp_c,
+                humidity_pct=humidity_pct,
+                reasons=reasons,
+            )
+            newly_alert = True
+        elif not reasons and was_alerting:
+            db.add_environment_alert(
+                cfg.db_path,
+                device_id=device_id,
+                kind="recovered",
+                temp_c=temp_c,
+                humidity_pct=humidity_pct,
+                reasons=[],
+            )
+        latest = {
+            "temp_c": reading["temp_c"],
+            "humidity_pct": reading["humidity_pct"],
+            "created_at": reading["created_at"],
+        }
+        return {
+            "ok": True,
+            "alert": bool(reasons),
+            "newly_alert": newly_alert,
+            "reasons": reasons,
+            "thresholds": env_thresholds(),
+            "latest": latest,
+        }
+
+    @app.get("/api/device/environment")
+    def device_environment_get(
+        device_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=ENV_ALERTS_DEFAULT_LIMIT),
+    ):
+        target = resolve_device_id(device_id)
+        bounded = max(1, min(int(limit), 200))
+        return {
+            "ok": True,
+            "latest": env_latest_view(target),
+            "thresholds": env_thresholds(),
+            "alerts": db.list_environment_alerts(cfg.db_path, limit=bounded, device_id=target),
+        }
 
     # ---- 7c. ESP32 板载摄像头：实时预览 / 抓图识药 ------------------------------
     @app.get("/api/camera/snapshot.png")

@@ -352,7 +352,9 @@ def test_background_scheduler_end_to_end_mock_tts_audio_download(make_config, tm
         due: list[dict] = []
         while time.monotonic() < deadline:
             due = c.get("/api/dashboard").json().get("due_reminders") or []
-            if due:
+            # 调度器先落库待办、再调 TTS 并回填 audio_url；等音频就绪再断言，
+            # 否则轮询正好撞上中间状态会偶发把“正在生成音频”误判成失败。
+            if due and due[0].get("audio_url"):
                 break
             time.sleep(0.1)
         assert len(due) == 1, f"后台调度器未在 8 秒内生成到点提醒：{due}"

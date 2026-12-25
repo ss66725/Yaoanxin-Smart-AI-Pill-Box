@@ -1,139 +1,148 @@
-# ESP32-S3 摄像头 / 本地人脸 / WiFi 预览 / BLE 实验分支
+# AI 药盒 · ESP32-S3 人脸识别 + WiFi 上报 + 实时预览（稳定基线）
 
-> 这是 `s3-face` 独立实验分支，**不替换** `firmware/s3-main` 的 Arduino 单舵机固件。
-> 目标：本地人脸识别（仅上报 ID / 姓名标签 / 相似度）＋ 摄像头预览/抓图送网关识药 ＋ 探索 BLE 近场链路。
-> **当前状态（2026-12-25 00:45）**：摄像头/人脸/板载抓图识药已有实板实测；BLE 与 WiFi/摄像头**不能同时常开**，已改为互斥模式但新固件未烧录验收。屏幕未到货。**不要把这套当作已完成的人脸开盖/门禁系统。**
+> **2026-12-25 当前状态（分两层，别混）：**
+> 1. **已上板验收的基线**：纯 WiFi 稳定版（`build-wifi-only-final.log`，`0x489a30`，app 余 34%）——预览 200、真实人脸 `sim=0.82` → HTTP 200。
+> 2. **当前 `main/` 已在这份基线上加入外设总集成**（DHT11 / 按键 / 触摸 / 三路舵机 / 语音 + 网关命令轮询），整包 `idf.py build` 通过（`0x494d70`，app 余 33%），**但这份新固件还没有串口/外设验收记录，所有新外设未上板验证**。
+>
+> BLE 实验已撤出主构建并完整存档到 [`archive_ble/`](archive_ble/README.md)；屏幕已到货（YY-TFT154-SPI-8P / ST7789 / 8pin / RES→3V3），专用屏幕 UI（`screen_ui`）**规划中**。独立分支 `s3-face/`，不替换现有 Arduino 固件 `s3-firmware/medbox_s3/`。
 
----
+> **接线文档按屏幕分两版**：[单色屏板（现行，1.3" OLED）](../硬件接线方案-单色屏板-OLED-20261225.md) · [彩色屏板（历史，1.54" ST7789）](../硬件接线方案-彩色屏板-ST7789-20261225.md)。固件当前走 OLED I2C（SCL=47 / SDA=21），ST7789 那套已停用。入口索引：[硬件接线方案-20261225.md](../硬件接线方案-20261225.md)。
 
-## 1. 已实测 vs 未验收
+## 1. 当前实测结果（2026-12-25 上午）
 
-### 已实测（基线）
+- **固件**：纯 WiFi-only 构建，BLE/NimBLE 未链接；`build-wifi-only-final.log` 产物 `s3_face.bin` **0x489a30 bytes**（约 4.75MB），app 分区余 **34%**。`sdkconfig` 中 `CONFIG_BT_ENABLED` / `CONFIG_BT_NIMBLE_ENABLED` 均关闭，`main/CMakeLists.txt` 不含 `bt`，`main/` 中无 BLE/模式切换源码。**这是上板验收的那份固件；当前 `main/` 已加外设总集成（见 1.1），尚无串口/外设验收。**
+- **启动**：烧录后按 EN/RST；串口能响应 `i`，返回 `CHECKIN_NET: STA SSID=OnePlus Turbo 6 5ACE board IP=10.164.233.157 gateway=http://10.164.233.166:8000/api/device/checkin`；`checkin_serial`/`checkin_auto` 任务恢复（`Commands:` 出现，3 秒自动识别日志正常）。
+- **预览**：板端 `GET http://10.164.233.157:8080/frame.rgb565` 返回 200 / 115200 字节；电脑网关 `GET /api/camera/snapshot.png` 连续返回 200 / PNG，实测耗时约 1.4–1.6 秒（偶尔 2.8 秒）。网关读取板子超时已从 4 秒提高到 **8 秒**，前端请求超时 9 秒。
+- **HTTP 上报通路**：串口 `t` 测试事件 → `CHECKIN_NET: FACE_EVENT OK id=1 name=TAN BOWEN sim=0.99 HTTP=200`；测试记录已从网关库删除。
+- **真实人脸上报**：10:11:52 对当前光线/位置重新录入 ID1 后，真实识别 `CHECKIN: result: id: 1, sim: 0.82` → `CHECKIN_NET: FACE_EVENT OK id=1 name=TAN BOWEN sim=0.82 HTTP=200`；网关 `face_checkins.id=6` 记录 `TAN BOWEN / face_id=1 / 0.82 / 2026-12-25T10:11:52+08:00`。旧真实记录 `id=2`（2026-12-24 22:59:42，0.67）保留。
+- **BLE**：当前固件无 BLE 日志、无广播；BLE/NimBLE、互斥切换代码和构建产物已完整留在 `archive_ble/`（非主构建），详见 `archive_ble/README.md`。三合一同时常开仍未解决。
+- 串口监视注意：pyserial 每次打开/关闭串口可能触发板子复位；短时间内不要频繁开关串口。需要发送 `e` 时，沿用同一个打开的串口，等板子启动并出现 `CHECKIN: result`/`No face detected` 后再发。
 
-- 硬件：GOOUUU ESP32-S3-CAM **N16R8**（16MB Flash + 8MB PSRAM）+ **OV3660**；左 USB-C 为原生 USB-Serial/JTAG（日志/烧录用），右 USB-C 的 CH343 与屏幕脚冲突，本分支不用。
-- 摄像头：OV3660 → **240×240 RGB565 big-endian** 实拍出图；预览 HTTP `GET :8080/frame.rgb565` 返回 **115200 字节**；网关转 PNG 并左右翻正，网页约每 1.3 秒抓一帧（**轮询快照，不是视频流**）。
-- 本地人脸：ESP-WHO `HumanFaceDetect` + `HumanFaceRecognizer`（MFN_S8_V1，阈值 0.5），人脸库在板子 `/spiflash/face.db`；ID 1 本地识别实测 `sim 0.60`，网关实测记录 `sim 0.67`。仅上报 `face_id/name/similarity`，**不上传人脸图片/特征**。
-- 板载抓图识药：网页触发“用板子拍药盒”→ 网关 `POST /api/device/medicine_scan` → TokenHub 视觉模型；实测识别出“氨咖黄敏胶囊”，**只给建议、必须人工核对**，不写药品库、不标已服用。
-- 人脸与用药事件分离：`POST /api/device/checkin` 写入 `face_checkins`；**人脸只表示“谁出现过”，不代表已服药，不是开盖依据**。
+## 1.1 2026-12-25 新增：DHT11 / 按键 / 触摸 / 三路舵机 / AI 语音（已实现未上板）
 
-### 未完成 / 不要宣称
+**状态：已实现、整包编译通过，但未上板。** 整包 `idf.py build` 通过（`build-board-integration2.log`，`0x494d70`，app 分区余 33%）；板子当时未连 USB，所有新外设都没有上板证据。
 
-- **BLE + WiFi + 摄像头同时常开**：实测因内部 SRAM 不足失败（相机 DMA / HTTP 任务 / LVGL 任务内存问题）。当前仓库代码是 **WiFi 为主、BLE 后备的分时互斥模式**：串口 `w` 切 WiFi、`b` 切 BLE，重启后只初始化一个无线栈；默认 WiFi。新互斥固件编译约 `0x4bffd0`（app 分区余约 31%），**尚未烧录验收**。
-- BLE 仅 NimBLE M1 骨架（广播名 `Medbox-S3`、服务 `0xFFF0`，见 `BLE_PROTOCOL.md`）；无加密配对/ACK/离线队列，**手机 App 没有 BLE 代码**。
-- TFT（ST7789 240×240）还没到货；显示/LVGL/按键逻辑未上板验证；可用备用 1.3" OLED（SH1106 I2C 128×64）仅适合做短文本状态屏，**未接入本分支**。
-- 无离线事件队列：WiFi 断开时本地识别可见但事件可能丢失；无云部署/HTTPS/MQTT；无鉴权，仅可信局域网。
-- 无活体检测：照片/屏幕可能骗过，不能做门锁/开盖凭据；光线、距离、闭眼会影响相似度。
+新增模块（均在 `main/`）：
 
-### 已知开发状态变化（务必如实对外）
+| 文件 | 作用 |
+|---|---|
+| `medbox_hw_config.h` | 引脚/角度/周期常量：DHT11=GPIO1、按键=GPIO3、触摸=GPIO14、舵机左=GPIO2/中=GPIO45/右=GPIO38、开 90°/关 0° |
+| `dht11_sensor.*` | DHT11 单总线，带超时/校验、上电 1.2s 稳定期、2s 采样缓存 |
+| `servo_bank.*` | 三路独立 SG90，LEDC timer2 + ch3/4/5，50Hz、500–2500us；限速小步进；初始化回关闭位 |
+| `button_input.*` | 按键消抖 40ms；触摸**自动探测空闲电平**（不硬编码高/低有效），稳定偏离≥50ms 算一次；悬空自动禁用触摸 |
+| `voice_assistant.*` | I2S 全双工 16k/16bit/单声道：触摸1 录音（≤15s，PSRAM 缓冲）→ 触摸2 停止 → 上传 `/api/device/voice_ask` → 下载 PCM → MAX98357 播放；另有 DHT 超限提示音 |
+| `medbox_board.*` | 总集成：10ms 输入轮询、2s 读 DHT、30s 上报 `/api/device/environment`、1s 轮询 `/api/device/command` 执行 servo；按键 → `/api/device/confirm_taken`；触摸 → 语音 |
 
-- 2026-12-24 晚曾实测：板子接 2.4G 热点 STA → 摄像头预览、本地人脸 + HTTP 上报、板载抓图识药；
-- 之后板子被拔下，网关摄像头接口显示 502 属于设备离线，不是网关路由问题；
-- 2026-12-25 00:45 之前板子未枚举到 USB；新互斥固件尚未烧录；**摄像头/人脸演示需重新接回并按下方验证**。
+串口新增（115200，左边 USB）：`1`/`2`/`3` = 左/中/右舵机开合切换；`k` = 模拟按键确认；`v` = 模拟触摸开始/停止语音；`T` = 打印板级状态（DHT/舵机/输入/语音）；`B` = 播报提示音。原 `e/r/d/a/s/i/t/h` 保留。
 
----
-
-## 2. 文件结构
+新依赖（`main/CMakeLists.txt`）：`json`、`esp_driver_i2s`、`esp_driver_ledc`、`esp_driver_gpio`、`esp_psram`。
 
 ```text
-firmware/s3-face/
-├─ CMakeLists.txt                 # ESP-IDF 工程；需要环境变量 ESP_WHO_DIR
-├─ main/
-│  ├─ app_main.cpp                # 启动入口（按互斥模式启动 WiFi 或 BLE）
-│  ├─ checkin_app.*               # 人脸录入/识别/串口命令
-│  ├─ checkin_net.*               # WiFi STA + 网关 HTTP 上报（本地配置从 dev_config.h 读取）
-│  ├─ camera_preview.*            # HTTP :8080/frame.rgb565（240×240 RGB565 BE）
-│  ├─ frame_cap_pipeline.*        # OV3660 legacy camera 抓帧 → ESP-WHO
-│  ├─ ble_service.*               # NimBLE M1 骨架：Medbox-S3 / 0xFFF0
-│  ├─ link_mode.*                 # WiFi / BLE 分时互斥模式（NVS 持久化）
-│  ├─ dev_config.example.h        # 复制为 dev_config.h 后填本地热点/网关（不入库）
-│  └─ idf_component.yml / CMakeLists.txt
-├─ components/esp32_s3_eye/       # 本地 BSP（XCLK 20MHz 等必要修改；Apache-2.0）
-├─ partitions.csv / sdkconfig.bsp.esp32_s3_eye
-├─ BLE_PROTOCOL.md                # GATT 草案（M1 骨架；不是已上线服务）
-├─ RADIO_MODE_DECISION.md         # 为什么 WiFi/BLE 互斥
-├─ tools/ble_medbox.py            # PC BLE 调试工具（未验证手机 App）
-└─ README.md
+接线与引脚安全（已按 2026-12-25 决定修正）
+- microSD 永不用：GPIO38/39/40 原为 SD_CMD/CLK/D0，现分别给右舵机 / I2S BCLK / I2S LRC；固件禁止调用 bsp_sdcard_mount。
+- GPIO46 留空（boot mode strapping）；GPIO45 只接中舵机黄线，禁止上拉/高电平，异常先拔该线。
+- GPIO3 按键、GPIO45 是启动配置脚：上电/下载时不要按住按键、不要让45被拉高。
+- GPIO48 是板载 WS2812 且同时做屏幕背光；GPIO2 接板载 IO2 灯（左舵机 PWM 会让它闪）。
+- 触摸模块 6 针、无丝印：VCC/GND/OUT 未确认前不要上电；固件会打印 TOUCH idle level 并自动探测。
+- 舵机必须外部 5V + 共地，绝不用板子 3.3V；三只同时起跳注意电源余量。
 ```
 
----
+**未验证项（已实现、未上板，不能声称已验证）**：DHT11 实际读数、舵机机械角度/三仓装配、按键与触摸真实事件、I2S 录音与功放出声、屏幕显示、语音端到端（需要网关在线且真实 TTS 出 PCM）。先按“单件上电、单件验收”的顺序加电。
 
-## 3. 接线（仅 TFT 参考；TFT 未到货，未上板验证）
+## 1.2 2026-12-25 晚：屏幕改为 1.3" OLED（已上板点亮）
 
-官方 S3-EYE 引脚（不是早期假设的 14/21/41/42/47）：
+ST7789 SPI 屏因 SPI3/GDMA 与摄像头争用、背光脚 GPIO48 被板载 LED 负载、供电不足等问题**暂停**（保留为拓展）。
+改用 1.3" 12864 OLED（4 针 I2C，控制器为 **SH1106**，地址 0x3C）：
 
-| TFT 引脚 | 接到 ESP32-S3-CAM | 说明 |
-|---|---|---|
-| VCC | 3V3 | 不要接 5V |
-| GND | GND | 共地 |
-| SCL/SCK | GPIO21 | SPI 时钟 |
-| SDA/MOSI | GPIO47 | SPI 数据 |
-| RES/RST | 3V3 或模块 NC | BSP 的 LCD RST=NC |
-| DC | GPIO43 | 数据/命令 |
-| CS | GPIO44 | 片选 |
-| BLK/LED | GPIO48 或 3V3 | 背光 |
+| OLED | ESP32-S3 |
+|---|---|
+| VCC | 3V3 |
+| GND | GND |
+| SCL | GPIO47 |
+| SDA | GPIO21 |
 
-摄像头走板载排线；确认方向与接触。电源不足/线松会导致花屏或识别失败。
+- 驱动在 `main/ui_screen.cpp`：页寻址（同时兼容 SSD1306/SH1106）、I2C 互斥锁、电荷泵延时、5x7 ASCII 字库（`oled_font5x7.inc`）。
+- 屏幕显示 7 行文字：`AI MEDBOX / 人脸结果 / NEXT 时间 / 温湿度 / L/M/R 三仓 / VOICE 状态`。
+- 已实测：`OLED: SSD1306 ready at 0x3C`、屏幕点亮显示文字、DHT11 读数 20.2C/47%、摄像头预览 200/115200 字节（0.35s）、网关预览 200。
+- **必须用足够电流的供电**（充电宝 5V/2A+）。笔记本 USB 口同时供摄像头+屏会掉压，表现为 WiFi 反复掉线/屏不亮。
+- 文档：`药盒-OLED替换屏幕说明-20261225.md`；可用固件备份：`s3-face/archive_builds/s3_face-oled-textui-20261225-ok.bin`。
 
----
+## 2. 硬件与接线
 
-## 4. 配置与构建
+- 硬件：**GOOUUU ESP32-S3-CAM N16R8**（ESP32-S3 双核 240MHz，16MB Flash，8MB PSRAM）+ **OV3660**。左 USB-C 实测 **COM14**（VID 303A PID 1001）是烧录/串口；右 USB-C 是 CH343 UART0，本分支不用。
+- 摄像头走 **legacy `espressif/esp32-camera` 2.2.0**，OV3660 → 240×240 RGB565 big-endian，`fb_count=4`，`CAMERA_FB_IN_PSRAM`，`CAMERA_GRAB_LATEST`。`esp_video` DVP 只收到半帧的路线已放弃。
+- 本地 BSP 拷贝在 `components/esp32_s3_eye`，XCLK = **20MHz**，`main/idf_component.yml` 用 `override_path` 指向它；`main/CMakeLists.txt` 依赖 `esp_wifi / esp_netif / esp_event / nvs_flash / esp_http_client / esp_http_server / esp_timer` 及 camera/ESP-WHO 组件。
+- 屏幕**已到货并核对实物**：`YY-TFT154-SPI-8P`、ST7789、240×240、8pin 无触摸；正面丝印 GND/VCC/SCL/SDA/RES/DC/CS/BLK。按官方 S3-EYE 引脚：SPI `SCL=GPIO21`、`SDA/MOSI=GPIO47`、`DC=GPIO43`、`CS=GPIO44`、`BLK=GPIO48`；VCC=3V3、GND=GND、**RES 接 3V3**（BSP 的 LCD RST=NC，靠 ST7789 软复位）。**右边 CH343 也走 GPIO43/44，接屏后不要用右口。**
+- 屏幕、三个舵机、麦克风/功放喇叭、AI 问答：**固件模块已实现并编译进整包，但都还没接、没上板**；专用屏幕 UI（`screen_ui`）仍**规划中**。后续接入顺序与注意事项见 `RADIO_MODE_DECISION.md` 第 7 节。
 
-要求：ESP-IDF 5.5.x（开发环境实测 5.5.4）、Espressif ESP-WHO checkout、对应 BSP 组件（仓库内 `components/esp32_s3_eye`）。
+## 3. 已实现功能
+
+### 板端 `main/`
+
+- `frame_cap_pipeline.cpp`：`LegacyCameraFetchNode` 初始化 OV3660（20MHz XCLK、RGB565、4 帧 PSRAM 缓存）并交给 ESP-WHO。
+- `checkin_app.cpp`：本地人脸录入/识别/显示；识别成功只上报 `face_id`、姓名、相似度，**不上传人脸图片或特征**。
+- `checkin_net.cpp`：WiFi STA 连接 2.4G 手机热点、自动重连；HTTP POST：
+  ```json
+  {"device_id":"medbox-01","face_id":1,"name":"TAN BOWEN","similarity":0.82}
+  ```
+  同一 ID 15 秒内不重复发；网络失败不会影响本地识别。
+- `camera_preview.cpp`：板载 HTTP 服务（端口 8080）：`GET /frame.rgb565` 返回当前一帧 240×240 RGB565 big-endian（115200 字节，无文件头），仅可信局域网使用，无鉴权。
+- 串口命令（115200）：
+  - `e`：录入当前人脸；**每次 `e` 会追加新特征 ID**（已有 ID1 时新录入会变成 ID2）。要替换 ID1：先 `d` 删到目标不存在，再 `e` 录入；本次已验证“删除旧 ID → 重新录入 ID1 → sim 0.82”。
+  - `r`：立即识别一次；`d`：删除最后一个特征；`a`：恢复自动识别（每 3 秒）。
+  - `i`：打印 WiFi 状态；`t`：向网关发一条测试事件（模拟数据，不是真实识别）；`s`：串口导出当前帧（诊断，会暂停自动识别，之后发 `a`）；`h`：帮助。
+  - **没有 BLE 的 `b/w` 命令**（已随 BLE 一起存档；当前纯 WiFi）。
+- 姓名映射：`start` 时 `name_for_id()`，ID1 = `TAN BOWEN`，2–5 = `USER 2..5`（ASCII/拼音；内置字体无中文）。当前只录入 ID1。
+
+### PC 端 `medbox-gateway`
+
+- `GET /api/camera/snapshot.png`：从 `BOARD_URL/frame.rgb565` 取帧 → 校验 115200 字节 → RGB565BE 转 PNG（左右翻正）→ 首页 ESP32 实时预览卡片（约每 1.3 秒刷新，轮询快照，不是连续视频流）。
+- `POST /api/device/medicine_scan`：取帧 → 翻正 PNG → TokenHub 视觉模型 → 药名/规格/用法建议；只返回 `need_confirm:true` 的结果，不写药品库/事件、不保存原图。
+- `POST /api/device/checkin` / `GET /api/device/checkins`：人脸事件存 `face_checkins` 表，与“已服用” `events` 分开；首页显示“最近人脸识别”，**不代表已服药**。
+- 当前实测网络：电脑在 2.4G 手机热点 `OnePlus Turbo 6 5ACE` 上，IP `10.164.233.166`；板子 IP `10.164.233.157`。配置：`main/checkin_net.cpp` 的 SSID/密码/网关 URL，`medbox-gateway/.env` 的 `BOARD_URL=http://10.164.233.157:8080`。换热点或 IP 变化时这些要同步改。
+- 网关启动：`medbox-gateway/.venv/Scripts/python.exe -m uvicorn app:app --host 0.0.0.0 --port 8000`（或 `start_gateway.bat`）；电脑浏览器 `http://127.0.0.1:8000/`。当前网关进程监听 8000。
+
+## 4. 编译
 
 ```powershell
-# 1) 本地配置（不入库）
-Copy-Item .\main\dev_config.example.h .\main\dev_config.h
-# 编辑 main/dev_config.h：2.4GHz 热点 SSID/密码、PC 网关 /api/device/checkin 地址
-
-# 2) 设置 ESP-IDF + ESP-WHO（路径按本机修改）
-. C:\Espressif\esp-idf\export.ps1
-$env:ESP_WHO_DIR = 'C:/Espressif/esp-who'
+. E:\Espressif\use-idf.ps1
+cd D:\02_AI\02ai_practice\s3-face
 $env:IDF_TARGET = 'esp32s3'
 $env:SDKCONFIG_DEFAULTS = 'sdkconfig.bsp.esp32_s3_eye'
 $env:BSP = 'esp32_s3_eye'
+# 组件下载需要时再设代理：$env:HTTP_PROXY='http://127.0.0.1:10808'; $env:HTTPS_PROXY=$env:HTTP_PROXY
 idf.py build
 ```
 
-- 需要把 ESP-WHO 的 `who_task / who_peripherals / who_frame_cap / who_detect / who_recognition / who_frame_lcd_disp / who_app` 组件目录通过 `ESP_WHO_DIR` 引入（见 `CMakeLists.txt`）。本分支在原开发机还打过少量兼容补丁；其他 ESP-IDF/ESP-WHO 版本若编译报错，需按日志适配，不代表本仓库可一键复现所有构建。
-- `esp32_s3_eye` 使用本地拷贝并通过 `main/idf_component.yml` 的 `override_path` 引入；`espressif/esp32-camera` 由组件管理器获取。
-- 网关 `gateway/.env` 的 `BOARD_URL` 要与板子 IP/端口一致（默认 `http://192.168.43.10:8080`）；`MEDBOX_GATEWAY_URL` 指向同一局域网内 PC 网关。
+- 上板验收的 WiFi-only 构建：`build-wifi-only-final.log`，产物 **0x489a30 bytes**，余 34%。
+- 当前 `main/`（含外设总集成）的最新构建：`build-board-integration2.log`，产物 **0x494d70 bytes**，app 余 33%；**尚无串口/外设验收记录**。
+- ESP-WHO 在 `E:\Espressif\esp-who`（`ESP_WHO_DIR` 可覆盖）。更早的 WiFi 基线 `build-preview.log` 为 `0x489a20`，仅多出串口/网络细节调整，体量基本一致。
+- `managed_components` 里的旧 `espressif__esp32_s3_eye` warning 可忽略，实际走本地 BSP；ESP-WHO 的兼容补丁仍在 E 盘环境。
 
-烧录时不要 `erase-flash`（会清掉 `/spiflash/face.db` 人脸库）；不同电脑 COM 口不同；建议只操作板载左侧 USB-C。开发者在本地使用 `esptool.py` 写入 `bootloader.bin / s3_face.bin / partition-table.bin`；也可先用 `idf.py -p COMx flash` 熟悉流程。**烧录成功 ≠ 识别稳定**，以实板日志/网关记录为准。
+## 5. 烧录与运行
 
----
-
-## 5. 运行与验收（最小步骤）
-
-```text
-串口 115200（左 USB-C 原生 USB Serial/JTAG）：
-  h  帮助
-  e  录入人脸特征（按提示）；r 立即识别；a 恢复自动识别；d 删除最后特征
-  i  打印网络/模式状态
-  w  切 WiFi 模式并重启；b 切 BLE 模式并重启
-  t  向当前模式发测试事件（测试数据）
-  s  抓一帧用于诊断
+```powershell
+. E:\Espressif\use-idf.ps1
+Set-Location D:\02_AI\02ai_practice\s3-face\build
+esptool.py --chip esp32s3 -p COM14 -b 460800 --before no_reset --after hard_reset write_flash --flash_mode dio --flash_freq 80m --flash_size 16MB 0x0 bootloader/bootloader.bin 0x10000 s3_face.bin 0x9000 partition_table/partition-table.bin
 ```
 
-1. 手机开 **2.4GHz** 热点，PC 与板子连同一热点；PC 启动 `gateway`（默认 `:8000`）。
-2. 板子 `dev_config.h` 填热点/网关，网关 `.env` 的 `BOARD_URL` 填板子 IP:8080。
-3. 串口 `i` 确认 `active=WiFi`；`curl.exe http://<板子IP>:8080/frame.rgb565 -o frame.rgb565` 应得到 **115200 字节**。
-4. 网页 `http://<PC_IP>:8000/` 打开摄像头卡片；点击“用板子拍药盒”验证识药建议（需人工核对）。
-5. 人脸验收：人退到约 50–60cm，整脸入镜、睁眼平视；串口/网页看到识别记录；查看网关的 `face_checkins`（仅 ID/标签/相似度）。
-6. 切 BLE：串口 `b` 重启后 `active=BLE`；此时摄像头 HTTP 预览不可用（预期），BLE 仍需配合 `BLE_PROTOCOL.md` / App 才能端到端使用；**目前不演示 BLE 闭环**。
+1. 板子运行中 → 下载模式：**按住右边 BOOT → 点按左边 EN/RST → 松开 BOOT**。
+2. 执行上面的命令（不要 `erase-flash`，人脸库 `/spiflash/face.db` 在板上；不要用会重置下载模式的默认 flash）。
+3. 烧完按一次左边 EN/RST 重启。串口 115200 应看到 `CHECKIN_NET: STA SSID=...`、`CAM_PREVIEW: preview HTTP server started on port 8080`、`Commands: e=enroll...`，不会出现 BLE 日志。**若烧的是当前含外设总集成的构建，还会看到 `BOARD:` 日志和 `1/2/3/k/v/T/B` 命令——那份构建未上板验证，先按单件上电顺序验。**
+4. 电脑确认在 2.4G 热点、网关运行：`curl.exe --noproxy "*" http://127.0.0.1:8000/api/health` 应返回 ok；打开首页能看到 ESP32 预览。
+5. 人脸验收：正对镜头、50–60cm、完整脸、睁眼平视；`r` 立即识别或 `a` 自动识别。成功日志 `CHECKIN: result: id: 1, sim: ...` → `CHECKIN_NET: FACE_EVENT OK ... HTTP=200`；网关 `/api/device/checkins` 出现新记录。
+6. 药盒验收：预览对准药盒正面，网页点“用板子拍药盒”；要 240×240 看清药名，结果只给建议、必须人工核对。
 
----
+## 6. 已知限制 / 下一步
 
-## 6. 安全边界
-
-- 人脸只用于**身份提示/打卡记录**，不做门禁/开盖；无活体检测；请勿把它写成安全认证。
-- 识别结果只是建议；用药识别必须人工确认；本分支不发送开盖指令（开盖属于 `gateway` 的 mock/单舵机分支）。
-- 开发板与网关无登录鉴权，仅可信局域网；不要暴露 80/8000/8080 端口到公网。
-- 真实人脸/药品图片属于敏感数据；本仓库不包含人脸库、抓拍照片或串口日志。
-- ESP-WHO / ESP-IDF / BSP 遵循各自开源许可证；见 `components/esp32_s3_eye/LICENSE`。
-
----
-
-## 7. 相关文档
-
-- [BLE 协议草案](BLE_PROTOCOL.md) · [为何 WiFi/BLE 互斥](RADIO_MODE_DECISION.md) · [PC BLE 工具](tools/README.md)
-- [网关 API 契约 v0.2](../../docs/API_CONTRACT-v0.2.md) · [架构说明](../../docs/ARCHITECTURE.md) · [项目边界](../../docs/SAFETY_AND_PRIVACY.md)
+- **BLE 未启用**：WiFi+BLE+摄像头预览同时常开上板失败（内部 SRAM 不足）；“WiFi 主 + BLE 后备”互斥版也因内存紧张/HTTP 预览变慢而回退。蓝牙代码和实验结论完整保留在 `archive_ble/`，以后研究从那里继续；当前演示不要用 BLE。
+- **三合一常开未解决**：不要把 8MB PSRAM 当成内部 SRAM 足够；失败日志在 `serial-ble-run.log`（DMA 23040 字节申请、最大连续块 8704 字节）和 `serial-ble-psram.log`（`ESP_ERR_HTTPD_TASK` 后 panic）。详见 `RADIO_MODE_DECISION.md`、`archive_ble/README.md`。
+- **屏幕/音频/舵机/AI 已实现但未上板**：TFT、三个舵机、麦克风/功放、AI 问答的固件模块都已编译进整包（`0x494d70`），但硬件没接、没有上板证据，不能当成已验证。先稳定当前 WiFi 基线，再按 `RADIO_MODE_DECISION.md` 第 7 节顺序单件加、单件验。
+- **实时预览是轮询快照**：约 1.3 秒刷新；板子响应有时 1.4–2.8 秒。网关超时 8 秒。预览服务/网关无鉴权，只用于可信局域网，不要暴露公网。
+- **WiFi/热点/IP 是硬编码开发配置**：手机热点需 2.4GHz（ESP32-S3 不支持 5GHz），换热点/IP 要改 `main/checkin_net.cpp` 并重烧 + 同步 `.env`；后续要做配网/云地址/鉴权。
+- 板端没有离线事件队列：WiFi 断开时本地识别仍运行，但该次事件会丢失；未做持久化补传、未上云。
+- **人脸模板**：`e` 会追加新 ID，不会覆盖已有 ID；当前只录 ID1。光照/距离变化会让相似度波动（实测 0.60/0.67/0.82）；阈值 0.5、无活体检测，仅演示级身份提醒。若识别总是 `who?`，在当前光线/距离下删掉旧模板并重录（本次重录后 0.82 通过）。注意串口频繁开合可能触发复位。
+- 药品识别只给模型建议（`need_confirm=true`），不自动添加药品、不写“已服用”；不要用于剂量/诊断。
+- 实测日志/证据：`s3-face/serial-wifi-only-enroll2.log`（真实 0.82 通过）、`serial-wifi-only-it.log`（串口 i/t）、`serial-wifi-only-boot*`、`flash-wifi-only-final.log`、`build-wifi-only-final.log`、`gateway-final2.log`、`wifi-only-face-diagnose2.png` 等。
+- 蓝牙实验存档说明见 [`archive_ble/README.md`](archive_ble/README.md)；历史决策见 [`RADIO_MODE_DECISION.md`](RADIO_MODE_DECISION.md)、[`BLE_PROTOCOL.md`](BLE_PROTOCOL.md)（均为 BLE 实验资料，不是当前主固件）。

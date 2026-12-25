@@ -241,13 +241,240 @@ class EventRecord {
   }
 }
 
+/// 仓位中文名：1=左仓、2=中仓、3=右仓（契约固定三仓，其他编号原样提示）。
+String servoSlotLabel(int slot) {
+  switch (slot) {
+    case 1:
+      return '左仓';
+    case 2:
+      return '中仓';
+    case 3:
+      return '右仓';
+    default:
+      return slot > 0 ? '仓位 #$slot' : '未知仓位';
+  }
+}
+
+/// 三仓舵机状态（GET /api/dashboard 的 `servo_states` item）。
+///
+/// 旧版网关没有该字段；字段缺失/类型不符时安全降级（[angle] 为 null、[state] 为空串），
+/// 界面显示“未知/未上报”，不会崩。
+class ServoState {
+  const ServoState({
+    required this.slot,
+    required this.state,
+    this.angle,
+    this.updatedAt,
+  });
+
+  /// 仓位编号：1=左、2=中、3=右。
+  final int slot;
+
+  /// 原始状态：契约是 `open` / `closed`，其他值原样保留由界面展示。
+  final String state;
+
+  /// 舵机角度 0~180；缺失或越界时为 null（界面显示“角度未知”）。
+  final int? angle;
+
+  /// 最近一次状态更新时间（ISO 字符串，可为 null）。
+  final String? updatedAt;
+
+  bool get isOpen => state == 'open';
+
+  String get stateLabel {
+    switch (state) {
+      case 'open':
+        return '已打开';
+      case 'closed':
+        return '已关闭';
+      default:
+        return state.trim().isEmpty ? '未知' : state.trim();
+    }
+  }
+
+  String get slotLabel => servoSlotLabel(slot);
+
+  factory ServoState.fromJson(Map<String, dynamic> json) {
+    final angle = _asInt(json['angle']);
+    return ServoState(
+      slot: _asInt(json['slot']) ?? 0,
+      state: _asString(json['state']).trim(),
+      // 越界角度不当成有效读数，避免界面显示 999°。
+      angle: (angle != null && angle >= 0 && angle <= 180) ? angle : null,
+      updatedAt: _asNullableString(json['updated_at']),
+    );
+  }
+}
+
+/// 温湿度阈值（GET /api/dashboard.environment.thresholds）。
+class EnvironmentThresholds {
+  const EnvironmentThresholds({
+    this.tempMinC,
+    this.tempMaxC,
+    this.humidityMinPct,
+    this.humidityMaxPct,
+  });
+
+  final double? tempMinC;
+  final double? tempMaxC;
+  final double? humidityMinPct;
+  final double? humidityMaxPct;
+
+  bool get hasTemp => tempMinC != null || tempMaxC != null;
+
+  bool get hasHumidity => humidityMinPct != null || humidityMaxPct != null;
+
+  bool get isEmpty => !hasTemp && !hasHumidity;
+
+  factory EnvironmentThresholds.fromJson(Map<String, dynamic> json) {
+    return EnvironmentThresholds(
+      tempMinC: _asDouble(json['temp_min_c']),
+      tempMaxC: _asDouble(json['temp_max_c']),
+      humidityMinPct: _asDouble(json['humidity_min_pct']),
+      humidityMaxPct: _asDouble(json['humidity_max_pct']),
+    );
+  }
+}
+
+/// 温湿度环境状态（GET /api/dashboard 的 `environment`，可能为 null）。
+class EnvironmentStatus {
+  const EnvironmentStatus({
+    this.tempC,
+    this.humidityPct,
+    this.alert = false,
+    this.reasons = const <String>[],
+    this.updatedAt,
+    this.thresholds = const EnvironmentThresholds(),
+  });
+
+  final double? tempC;
+  final double? humidityPct;
+
+  /// 网关判定是否超出设定范围（只做环境提示，不是医疗诊断）。
+  final bool alert;
+
+  /// 越界原因（中文短句，可能为空）。
+  final List<String> reasons;
+
+  /// 数据更新时间（ISO 字符串，可为 null）。
+  final String? updatedAt;
+
+  final EnvironmentThresholds thresholds;
+
+  bool get hasReading => tempC != null || humidityPct != null;
+
+  factory EnvironmentStatus.fromJson(Map<String, dynamic> json) {
+    final rawReasons = _asStringList(json['reasons'])
+        .map((String e) => e.trim())
+        .where((String e) => e.isNotEmpty)
+        .toList(growable: false);
+    return EnvironmentStatus(
+      tempC: _asDouble(json['temp_c']),
+      humidityPct: _asDouble(json['humidity_pct']),
+      alert: json['alert'] == true,
+      reasons: rawReasons,
+      updatedAt: _asNullableString(json['updated_at']),
+      thresholds: EnvironmentThresholds.fromJson(_asMap(json['thresholds'])),
+    );
+  }
+}
+
+/// 环境告警条目（GET /api/dashboard 的 `environment_alerts` item）。
+class EnvironmentAlert {
+  const EnvironmentAlert({
+    required this.id,
+    required this.kind,
+    required this.message,
+    this.createdAt,
+  });
+
+  final int id;
+
+  /// 告警类型（契约只约定 `kind`，未知值原样展示）。
+  final String kind;
+
+  /// 告警文案（中文，可能为空）。
+  final String message;
+
+  final String? createdAt;
+
+  /// 网关只发 `alert` / `recovered`；旧版本/其他来源的细分值继续兼容。
+  bool get isRecovered => kind == 'recovered';
+
+  String get kindLabel {
+    switch (kind) {
+      case 'alert':
+        return '环境告警';
+      case 'recovered':
+        return '环境已恢复正常';
+      case 'temp':
+        return '温度告警';
+      case 'temp_high':
+        return '温度过高';
+      case 'temp_low':
+        return '温度过低';
+      case 'humidity':
+        return '湿度告警';
+      case 'humidity_high':
+        return '湿度过高';
+      case 'humidity_low':
+        return '湿度过低';
+      default:
+        return kind.trim().isEmpty ? '环境告警' : kind.trim();
+    }
+  }
+
+  factory EnvironmentAlert.fromJson(Map<String, dynamic> json) {
+    return EnvironmentAlert(
+      id: _asInt(json['id']) ?? 0,
+      kind: _asString(json['kind']).trim(),
+      message: _asString(json['message']).trim(),
+      createdAt: _asNullableString(json['created_at']),
+    );
+  }
+}
+
 /// GET /api/dashboard
+/// 最近一次人脸识别上报（网关 `face_checkins`）。识别到人不等于已服药。
+class FaceCheckin {
+  const FaceCheckin({
+    required this.id,
+    required this.faceId,
+    required this.name,
+    required this.similarity,
+    this.createdAt,
+  });
+
+  final int id;
+  final int faceId;
+  final String name;
+  final double similarity;
+  final String? createdAt;
+
+  String get displayName => name.trim().isNotEmpty ? name.trim() : 'ID $faceId';
+
+  factory FaceCheckin.fromJson(Map<String, dynamic> json) {
+    final String created = _asString(json['created_at']);
+    return FaceCheckin(
+      id: _asInt(json['id']) ?? 0,
+      faceId: _asInt(json['face_id']) ?? 0,
+      name: _asString(json['name']),
+      similarity: _asDouble(json['similarity']) ?? 0,
+      createdAt: created.isEmpty ? null : created,
+    );
+  }
+}
+
 class DashboardData {
   const DashboardData({
     required this.device,
     required this.medicinesCount,
     required this.next,
     required this.todayEvents,
+    this.servoStates = const <ServoState>[],
+    this.environment,
+    this.environmentAlerts = const <EnvironmentAlert>[],
+    this.lastFaceCheckin,
   });
 
   final DeviceInfo device;
@@ -255,17 +482,42 @@ class DashboardData {
   final NextDose? next;
   final List<EventRecord> todayEvents;
 
-  DashboardData copyWith({DeviceInfo? device}) {
+  /// 三仓舵机状态（左/中/右）。旧版网关没有 `servo_states` 时为空列表。
+  final List<ServoState> servoStates;
+
+  /// 温湿度环境状态；旧版网关没有 `environment`（或未上报）时为 null。
+  final EnvironmentStatus? environment;
+
+  /// 最近的环境告警（旧版网关没有 `environment_alerts` 时为空列表）。
+  final List<EnvironmentAlert> environmentAlerts;
+
+  /// 最近一次人脸识别（旧版网关/从未识别时为 null）。仅表示“识别到谁”，不代表已服药。
+  final FaceCheckin? lastFaceCheckin;
+
+  DashboardData copyWith({
+    DeviceInfo? device,
+    List<ServoState>? servoStates,
+    EnvironmentStatus? environment,
+    List<EnvironmentAlert>? environmentAlerts,
+    FaceCheckin? lastFaceCheckin,
+  }) {
     return DashboardData(
       device: device ?? this.device,
       medicinesCount: medicinesCount,
       next: next,
       todayEvents: todayEvents,
+      servoStates: servoStates ?? this.servoStates,
+      environment: environment ?? this.environment,
+      environmentAlerts: environmentAlerts ?? this.environmentAlerts,
+      lastFaceCheckin: lastFaceCheckin ?? this.lastFaceCheckin,
     );
   }
 
   factory DashboardData.fromJson(Map<String, dynamic> json) {
     final nextRaw = json['next'];
+    final servoRaw = json['servo_states'];
+    final environmentRaw = json['environment'];
+    final alertsRaw = json['environment_alerts'];
     return DashboardData(
       device: DeviceInfo.fromJson(_asMap(json['device'])),
       medicinesCount: _asInt(json['medicines_count']) ?? 0,
@@ -276,6 +528,24 @@ class DashboardData {
                 .map((e) => EventRecord.fromJson(_asMap(e)))
                 .toList(growable: false)
           : const <EventRecord>[],
+      servoStates: servoRaw is List
+          ? servoRaw
+                .whereType<Map>()
+                .map((e) => ServoState.fromJson(_asMap(e)))
+                .toList(growable: false)
+          : const <ServoState>[],
+      environment: environmentRaw is Map
+          ? EnvironmentStatus.fromJson(_asMap(environmentRaw))
+          : null,
+      environmentAlerts: alertsRaw is List
+          ? alertsRaw
+                .whereType<Map>()
+                .map((e) => EnvironmentAlert.fromJson(_asMap(e)))
+                .toList(growable: false)
+          : const <EnvironmentAlert>[],
+      lastFaceCheckin: json['last_face_checkin'] is Map
+          ? FaceCheckin.fromJson(_asMap(json['last_face_checkin']))
+          : null,
     );
   }
 }

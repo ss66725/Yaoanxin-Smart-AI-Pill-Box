@@ -35,6 +35,8 @@
     summaryError: null,
     summarySeq: 0,
     busy: { open: false, reminder: false, vision: false, health: false, med: false, event: false, toggle: false, cameraScan: false, user: false, undo: false, chatClear: false },
+    // 三仓舵机：按仓位记录正在提交的动作（'open' / 'close'），用于按钮 disable
+    servoBusy: {},
     vision: null,
     lastError: null,
     toastTimer: null,
@@ -401,10 +403,236 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 三仓药盒（左/中/右独立舵机）与温湿度环境
+  // 数据只来自 dashboard.servo_states / environment / environment_alerts；
+  // 旧网关没有这些字段时显示“网关暂不支持 / 尚未上报”，不报错也不本地假装状态。
+  // ---------------------------------------------------------------------------
+  const SERVO_SLOTS = [
+    { slot: 1, label: '左仓' },
+    { slot: 2, label: '中仓' },
+    { slot: 3, label: '右仓' },
+  ];
+  const ENV_ALERT_HINT = '环境超出设定范围，请检查药盒存放环境（非医疗诊断）';
+
+  function dashHas(dash, key) {
+    return !!(dash && typeof dash === 'object' && Object.prototype.hasOwnProperty.call(dash, key));
+  }
+
+  function envValue(value, unit) {
+    if (value === null || value === undefined || value === '') return '—';
+    const num = Number(value);
+    if (!Number.isFinite(num)) return '—';
+    const text = Number.isInteger(num) ? String(num) : (Math.round(num * 10) / 10).toFixed(1);
+    return text + unit;
+  }
+
+  function servoStateMeta(state) {
+    if (state === 'open') return { text: '已打开', cls: 'open' };
+    if (state === 'closed') return { text: '已关闭', cls: 'closed' };
+    return { text: '尚未上报', cls: 'unknown' };
+  }
+
+  function servoRowHtml(meta) {
+    const dash = state.dashboard;
+    const rows = dash && Array.isArray(dash.servo_states) ? dash.servo_states : [];
+    const row = rows.find((item) => item && Number(item.slot) === meta.slot) || null;
+    const info = servoStateMeta(row ? row.state : null);
+    const busyAction = state.servoBusy[meta.slot] || '';
+    const parts = [];
+    if (row && row.angle !== null && row.angle !== undefined && Number.isFinite(Number(row.angle))) {
+      parts.push(`角度 ${Math.round(Number(row.angle) * 10) / 10}°`);
+    }
+    if (row && row.updated_at) parts.push(`${formatDateTime(row.updated_at)} 更新`);
+    const metaText = parts.length ? parts.join(' · ') : (row ? '角度尚未上报' : '等待药盒上报状态');
+    const disabled = busyAction ? ' disabled' : '';
+    const openText = busyAction === 'open' ? '发送中…' : '打开';
+    const closeText = busyAction === 'close' ? '发送中…' : '关闭';
+    return `<div class="servo-slot">
+      <div class="servo-head">
+        <span class="servo-name">${esc(meta.label)}</span>
+        <span class="servo-state ${info.cls}">${esc(info.text)}</span>
+      </div>
+      <p class="servo-meta">${esc(metaText)}</p>
+      <div class="servo-actions">
+        <button class="btn small primary" type="button" data-servo-slot="${meta.slot}" data-servo-action="open" aria-label="打开${esc(meta.label)}仓门"${disabled}>${esc(openText)}</button>
+        <button class="btn small ghost" type="button" data-servo-slot="${meta.slot}" data-servo-action="close" aria-label="关闭${esc(meta.label)}仓门"${disabled}>${esc(closeText)}</button>
+      </div>
+    </div>`;
+  }
+
+  function renderServoCard() {
+    const list = $('#servoList');
+    const badge = $('#servoBadge');
+    if (!list) return;
+    const dash = state.dashboard;
+    const supported = dashHas(dash, 'servo_states');
+    const rows = supported && Array.isArray(dash.servo_states) ? dash.servo_states : [];
+    if (badge) {
+      if (!dash) {
+        badge.className = 'badge';
+        badge.textContent = '—';
+      } else if (!supported) {
+        badge.className = 'badge';
+        badge.textContent = '暂不支持';
+      } else if (!rows.length) {
+        badge.className = 'badge';
+        badge.textContent = '尚未上报';
+      } else {
+        const opened = rows.filter((item) => item && item.state === 'open').length;
+        badge.className = 'badge ' + (opened ? 'open' : 'closed');
+        badge.textContent = opened ? `${opened}/3 已打开` : '全部关闭';
+      }
+    }
+    if (!dash) {
+      list.innerHTML = '<p class="muted small">正在读取药盒仓位…</p>';
+      return;
+    }
+    if (!supported) {
+      list.innerHTML = '<div class="empty"><strong>网关暂不支持三仓状态</strong>当前网关版本没有返回 servo_states，升级网关后这里会显示左/中/右仓的开关状态。</div>';
+      return;
+    }
+    if (!rows.length) {
+      list.innerHTML = '<div class="empty"><strong>仓位状态尚未上报</strong>药盒连接并上报后，这里会显示左/中/右仓的开关状态与角度。</div>';
+      return;
+    }
+    list.innerHTML = SERVO_SLOTS.map(servoRowHtml).join('');
+  }
+
+  function envAlertsHtml(alerts) {
+    const items = Array.isArray(alerts) ? alerts.slice() : [];
+    if (!items.length) return '<p class="env-alerts-empty">暂无告警</p>';
+    const sorted = items.sort((a, b) => String((b && b.created_at) || '').localeCompare(String((a && a.created_at) || '')));
+    const rows = sorted.slice(0, 5).map((item) => {
+      const kind = item && item.kind === 'recovered' ? 'recovered' : 'alert';
+      const label = kind === 'recovered' ? '恢复' : '告警';
+      const message = (item && item.message) || (kind === 'recovered' ? '环境已恢复正常' : ENV_ALERT_HINT);
+      const when = item && item.created_at ? formatDateTime(item.created_at) : '';
+      return `<li class="env-alert-row ${kind}">
+        <span class="env-alert-kind">${esc(label)}</span>
+        <span class="env-alert-msg">${esc(message)}</span>
+        ${when ? `<span class="env-alert-time">${esc(when)}</span>` : ''}
+      </li>`;
+    }).join('');
+    return `<div class="env-alerts"><p class="env-alerts-title">最近告警</p><ul class="env-alert-list">${rows}</ul></div>`;
+  }
+
+  function renderEnvCard() {
+    const box = $('#envBody');
+    const badge = $('#envBadge');
+    if (!box) return;
+    const dash = state.dashboard;
+    const supported = dashHas(dash, 'environment');
+    const env = supported && dash.environment && typeof dash.environment === 'object' ? dash.environment : null;
+    const alerts = dash && Array.isArray(dash.environment_alerts) ? dash.environment_alerts : [];
+    if (!dash) {
+      if (badge) { badge.className = 'badge'; badge.textContent = '—'; }
+      box.innerHTML = '<p class="muted small">正在读取温湿度…</p>';
+      return;
+    }
+    if (!supported) {
+      if (badge) { badge.className = 'badge'; badge.textContent = '暂不支持'; }
+      box.innerHTML = '<div class="empty"><strong>网关暂不支持环境数据</strong>当前网关版本没有返回 environment，升级网关后这里会显示温度、湿度与阈值。</div>';
+      return;
+    }
+    if (!env) {
+      if (badge) { badge.className = 'badge'; badge.textContent = '尚未上报'; }
+      box.innerHTML = '<div class="empty"><strong>温湿度尚未上报</strong>药盒上报环境数据后，这里会显示温度、湿度、阈值与告警记录。</div>'
+        + envAlertsHtml(alerts);
+      return;
+    }
+    const alert = env.alert === true;
+    const reasons = Array.isArray(env.reasons) ? env.reasons.filter((item) => item != null && String(item).trim() !== '') : [];
+    const th = env.thresholds && typeof env.thresholds === 'object' ? env.thresholds : null;
+    const thParts = [];
+    if (th) {
+      const tempRange = `温度 ${envValue(th.temp_min_c, '°C')} ~ ${envValue(th.temp_max_c, '°C')}`;
+      const humRange = `湿度 ${envValue(th.humidity_min_pct, '%')} ~ ${envValue(th.humidity_max_pct, '%')}`;
+      if (tempRange.indexOf('—') === -1 || th.temp_min_c != null || th.temp_max_c != null) thParts.push(tempRange);
+      if (th.humidity_min_pct != null || th.humidity_max_pct != null) thParts.push(humRange);
+    }
+    if (badge) {
+      badge.className = 'badge ' + (alert ? 'offline' : 'open');
+      badge.textContent = alert ? '环境异常' : '正常';
+    }
+    const reasonsHtml = reasons.length
+      ? `<ul class="env-reasons">${reasons.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>`
+      : '';
+    box.innerHTML = `
+      <div class="env-metrics">
+        <div class="env-metric ${alert ? 'alert' : 'ok'}"><span class="env-label">温度</span><strong>${esc(envValue(env.temp_c, '°C'))}</strong></div>
+        <div class="env-metric ${alert ? 'alert' : 'ok'}"><span class="env-label">湿度</span><strong>${esc(envValue(env.humidity_pct, '%'))}</strong></div>
+      </div>
+      <p class="env-status ${alert ? 'alert' : 'ok'}">${alert ? '⚠ 环境超出设定范围' : '✓ 环境正常'}</p>
+      ${reasonsHtml}
+      ${alert ? `<p class="env-note">${esc(ENV_ALERT_HINT)}</p>` : ''}
+      ${thParts.length ? `<p class="env-thresholds">设定范围：${esc(thParts.join(' · '))}</p>` : ''}
+      <p class="env-updated">${env.updated_at ? `最近更新：${esc(formatDateTime(env.updated_at))}` : '最近更新：—'}</p>
+      ${envAlertsHtml(alerts)}`;
+  }
+
+  // refreshAll / 定时刷新 / 开盖后都会走 renderHome，这里统一重绘，避免旧内容残留
+  function renderDevicePanels() {
+    renderServoCard();
+    renderEnvCard();
+  }
+
+  async function pollServoState(slot, action, epoch) {
+    // 只轮询 dashboard，等药盒自己上报；拿不到就停，绝不本地改成“已打开”
+    for (let i = 0; i < 4; i += 1) {
+      await sleep(900);
+      if (epoch !== state.userEpoch) return;
+      try {
+        const dash = await uget('/dashboard');
+        if (epoch !== state.userEpoch) return;
+        if (!dashHas(dash, 'servo_states')) return; // 旧网关：不轮询
+        state.dashboard = dash;
+        state.lastError = null;
+        setConnection(true, '已连接');
+        renderHome();
+        const row = Array.isArray(dash.servo_states)
+          ? dash.servo_states.find((item) => item && Number(item.slot) === slot)
+          : null;
+        if (row && row.state === action) return;
+      } catch (_) {
+        return;
+      }
+    }
+  }
+
+  function servoErrorText(err) {
+    const message = (err && err.message) || '';
+    // 网关正常时给的是中文提示；旧网关 404 之类会回英文，兜底成中文再附原文
+    if (/[\u4e00-\u9fff]/.test(message)) return message;
+    return '发送仓位命令失败，请稍后重试' + (message ? `（${message}）` : '');
+  }
+
+  async function handleServoAction(slot, action) {
+    const key = String(slot);
+    const which = action === 'close' ? 'close' : 'open';
+    if (state.servoBusy[key]) return;
+    state.servoBusy[key] = which;
+    renderServoCard();
+    const epoch = state.userEpoch;
+    try {
+      await postJson('/device/servo', { slot: Number(slot), action: which });
+      toast('命令已发送，等待药盒执行', 'success', 4200);
+      pollServoState(Number(slot), which, epoch);
+    } catch (err) {
+      toast(servoErrorText(err), 'error', 4800);
+      console.error('[servo]', err);
+    } finally {
+      delete state.servoBusy[key];
+      renderServoCard();
+    }
+  }
+
   function renderHome() {
     const content = $('#nextContent');
     const dash = state.dashboard;
     renderDueBanner();
+    // 三仓药盒 / 温湿度：放在最前面，dashboard 为 null（离线、切换用药人）时也要重绘
+    renderDevicePanels();
     if (!content) return;
 
     if (!dash) {
@@ -711,7 +939,7 @@
   // ESP32 板载摄像头：实时预览（约 1.3 秒自动刷新）+ 板子抓图识药
   // ---------------------------------------------------------------------------
   const CAMERA_POLL_MS = 1300;
-  const CAMERA_TIMEOUT_MS = 5000;
+  const CAMERA_TIMEOUT_MS = 9000;
   const camera = {
     timer: null,
     inFlight: false,
@@ -1821,6 +2049,11 @@
       const dueAck = event.target.closest('[data-due-ack]');
       if (dueAck) {
         handleDueAction(dueAck.dataset.dueAck, false, dueAck);
+        return;
+      }
+      const servoBtn = event.target.closest('[data-servo-slot]');
+      if (servoBtn) {
+        handleServoAction(servoBtn.dataset.servoSlot, servoBtn.dataset.servoAction);
         return;
       }
       const deleteBtn = event.target.closest('[data-delete-med]');

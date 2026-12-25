@@ -796,4 +796,304 @@ void main() {
     expect(s.disclaimer, contains('不构成医疗建议'));
     expect(s.user?.displayName, '张三');
   });
+
+  test('fetchCameraSnapshot 请求 snapshot.png、带时间戳并返回 PNG 字节', () async {
+    late Uri seen;
+    final png = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    final api = clientWith((http.Request request) async {
+      seen = request.url;
+      expect(request.headers['Accept'], 'image/png');
+      return http.Response.bytes(
+        png,
+        200,
+        headers: <String, String>{'content-type': 'image/png'},
+      );
+    });
+
+    final bytes = await api.fetchCameraSnapshot();
+
+    expect(seen.path, '/api/camera/snapshot.png');
+    expect(seen.queryParameters['t'], isNotEmpty);
+    expect(bytes, png);
+  });
+
+  test('fetchCameraSnapshot 把网关 502 JSON 转成中文错误', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': false,
+        'error': '读取板子画面失败：板子未响应或网络不通',
+      }, 502);
+    });
+
+    expect(
+      () => api.fetchCameraSnapshot(),
+      throwsA(
+        isA<ApiException>()
+            .having((ApiException e) => e.statusCode, 'statusCode', 502)
+            .having(
+              (ApiException e) => e.message,
+              'message',
+              contains('读取摄像头画面失败（HTTP 502）：读取板子画面失败：板子未响应或网络不通'),
+            ),
+      ),
+    );
+  });
+
+  test('fetchCameraSnapshot 拒绝 HTTP 200 但不是 PNG 的内容', () async {
+    final api = clientWith((http.Request request) async {
+      return http.Response('<html>not an image</html>', 200);
+    });
+
+    expect(
+      () => api.fetchCameraSnapshot(),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('不是 PNG 图片'),
+        ),
+      ),
+    );
+  });
+
+  test('fetchCameraSnapshot 网络异常给出手机/电脑同网提示', () async {
+    final api = clientWith((http.Request request) async {
+      throw const SocketException('connection refused');
+    });
+
+    expect(
+      () => api.fetchCameraSnapshot(),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('手机与电脑在同一 WiFi/热点'),
+        ),
+      ),
+    );
+  });
+
+  test('commandServo POST 正确的 slot/action JSON 并返回 command_id', () async {
+    late http.Request seen;
+    final api = clientWith((http.Request request) async {
+      seen = request;
+      return jsonResponse(<String, dynamic>{'ok': true, 'command_id': 42});
+    });
+
+    final id = await api.commandServo(slot: 2, action: 'open');
+
+    expect(id, 42);
+    expect(seen.method, 'POST');
+    expect(seen.url.toString(), 'http://192.168.43.1:8000/api/device/servo');
+    expect(seen.headers['Content-Type'], contains('application/json'));
+    expect(jsonDecode(seen.body), <String, dynamic>{
+      'slot': 2,
+      'action': 'open',
+    });
+  });
+
+  test('commandServo 的 ok 不为 true / 缺 command_id 都转中文错误', () async {
+    final notOk = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{'ok': false, 'error': '仓位忙'});
+    });
+    expect(
+      () => notOk.commandServo(slot: 1, action: 'open'),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('开合药仓失败：仓位忙'),
+        ),
+      ),
+    );
+
+    // ok=true 但没有 command_id：无法确认命令已入队。
+    final noId = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{'ok': true});
+    });
+    expect(
+      () => noId.commandServo(slot: 1, action: 'close'),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('缺少 command_id'),
+        ),
+      ),
+    );
+
+    // 网关明确报错（SQLite 以字符串返回 command_id 也要能解析）。
+    final httpError = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'detail': '舵机命令入队失败：设备未连接',
+      }, 503);
+    });
+    expect(
+      () => httpError.commandServo(slot: 3, action: 'open'),
+      throwsA(
+        isA<ApiException>()
+            .having((ApiException e) => e.statusCode, 'statusCode', 503)
+            .having(
+              (ApiException e) => e.message,
+              'message',
+              contains('开合药仓失败（HTTP 503）：舵机命令入队失败：设备未连接'),
+            ),
+      ),
+    );
+
+    final stringId = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{'ok': true, 'command_id': '77'});
+    });
+    expect(await stringId.commandServo(slot: 1, action: 'open'), 77);
+  });
+
+  test('commandServo 本地校验仓位与动作，非法参数不发请求', () async {
+    var requested = false;
+    final api = clientWith((http.Request request) async {
+      requested = true;
+      return jsonResponse(<String, dynamic>{'ok': true, 'command_id': 1});
+    });
+
+    expect(
+      () => api.commandServo(slot: 0, action: 'open'),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('仓位编号'),
+        ),
+      ),
+    );
+    expect(
+      () => api.commandServo(slot: 4, action: 'open'),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('仓位编号'),
+        ),
+      ),
+    );
+    expect(
+      () => api.commandServo(slot: 1, action: 'toggle'),
+      throwsA(
+        isA<ApiException>().having(
+          (ApiException e) => e.message,
+          'message',
+          contains('动作只能是 open'),
+        ),
+      ),
+    );
+    expect(requested, isFalse);
+  });
+
+  test('fetchDashboard 解析 servo_states / environment / environment_alerts', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': true,
+        'device': <String, dynamic>{
+          'id': 'medbox-01',
+          'lid': 'closed',
+          'online': true,
+          'mode': 'device',
+        },
+        'medicines_count': 2,
+        'next': null,
+        'today_events': <dynamic>[],
+        'servo_states': <dynamic>[
+          <String, dynamic>{
+            'slot': 1,
+            'state': 'open',
+            'angle': 90,
+            'updated_at': '2026-12-25T10:00:00+08:00',
+          },
+          <String, dynamic>{'slot': 2, 'state': 'closed', 'angle': '0'},
+          // 越界角度当成无效读数，避免界面显示 999°。
+          <String, dynamic>{'slot': 3, 'state': 'closed', 'angle': 999},
+        ],
+        'environment': <String, dynamic>{
+          'temp_c': '26.5',
+          'humidity_pct': 55,
+          'alert': true,
+          'reasons': <dynamic>['温度 26.5 ℃ 高于上限 25.0 ℃', ''],
+          'updated_at': '2026-12-25T10:00:00+08:00',
+          'thresholds': <String, dynamic>{
+            'temp_min_c': 18,
+            'temp_max_c': 25,
+            'humidity_min_pct': 40,
+            'humidity_max_pct': 70,
+          },
+        },
+        'environment_alerts': <dynamic>[
+          <String, dynamic>{
+            'id': 7,
+            'kind': 'temp_high',
+            'message': '温度 26.5 ℃ 超过上限 25.0 ℃',
+            'created_at': '2026-12-25T09:00:00+08:00',
+          },
+          <String, dynamic>{'id': 8, 'kind': 'humidity_low', 'message': '湿度过低'},
+        ],
+      });
+    });
+
+    final dashboard = await api.fetchDashboard();
+
+    expect(dashboard.servoStates, hasLength(3));
+    final left = dashboard.servoStates.first;
+    expect(left.slot, 1);
+    expect(left.slotLabel, '左仓');
+    expect(left.isOpen, isTrue);
+    expect(left.stateLabel, '已打开');
+    expect(left.angle, 90);
+    expect(left.updatedAt, '2026-12-25T10:00:00+08:00');
+    expect(dashboard.servoStates[1].angle, 0);
+    expect(dashboard.servoStates[2].angle, isNull);
+    expect(servoSlotLabel(2), '中仓');
+    expect(servoSlotLabel(3), '右仓');
+
+    final env = dashboard.environment!;
+    expect(env.tempC, 26.5);
+    expect(env.humidityPct, 55);
+    expect(env.alert, isTrue);
+    expect(env.reasons, hasLength(1));
+    expect(env.reasons.single, contains('高于上限'));
+    expect(env.thresholds.tempMinC, 18);
+    expect(env.thresholds.tempMaxC, 25);
+    expect(env.thresholds.humidityMinPct, 40);
+    expect(env.thresholds.humidityMaxPct, 70);
+    expect(env.hasReading, isTrue);
+
+    expect(dashboard.environmentAlerts, hasLength(2));
+    expect(dashboard.environmentAlerts.first.id, 7);
+    expect(dashboard.environmentAlerts.first.kindLabel, '温度过高');
+    expect(dashboard.environmentAlerts[1].kindLabel, '湿度过低');
+  });
+
+  test('旧版 dashboard 缺少/类型不符的 servo、environment 字段时安全降级', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': true,
+        'device': <String, dynamic>{'id': 'medbox-01', 'lid': 'closed'},
+        'medicines_count': 0,
+        // 字段类型不符（不是列表/对象）也不能崩。
+        'servo_states': 'not-a-list',
+        'environment': 42,
+        'environment_alerts': <String, dynamic>{'id': 1},
+      });
+    });
+
+    final dashboard = await api.fetchDashboard();
+
+    expect(dashboard.device.id, 'medbox-01');
+    expect(dashboard.servoStates, isEmpty);
+    expect(dashboard.environment, isNull);
+    expect(dashboard.environmentAlerts, isEmpty);
+    // copyWith（刷新设备状态时使用）不能丢掉这三个字段。
+    final copied = dashboard.copyWith(
+      device: DeviceInfo.fromJson(<String, dynamic>{'id': 'x', 'lid': 'open'}),
+    );
+    expect(copied.servoStates, isEmpty);
+    expect(copied.environment, isNull);
+    expect(copied.environmentAlerts, isEmpty);
+  });
 }

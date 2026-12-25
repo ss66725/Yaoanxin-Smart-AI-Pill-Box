@@ -4,6 +4,7 @@
 - 每 0.5s（可配置）用与真机相同的 claim 逻辑拉取一条 pending 命令；
 - 收到 `open`：把设备状态置为 lid=open / online=true，写一条 events.type=opened，
   并在 MOCK_OPEN_SECONDS 秒后自动回到 lid=closed；
+- 只领取 cmd="open"：舵机（cmd="servo"）等其它命令留给真机/调试接口领取，不会被 mock 吞掉；
 - 每个 tick 更新 last_seen（模拟心跳），online 恒为 true；
 - 单轮异常只记日志、不退出循环；任务被取消时安静结束。
 """
@@ -39,7 +40,8 @@ async def mock_device_loop(
     try:
         while True:
             try:
-                command = db.claim_next_command(db_path, device_id)
+                # 只领 open：否则 mock 会把舵机等命令当“未知命令”吃掉，板子永远收不到。
+                command = db.claim_next_command(db_path, device_id, only_cmds=("open",))
                 if command is not None and command.get("cmd") == "open":
                     db.set_device_state(
                         db_path,

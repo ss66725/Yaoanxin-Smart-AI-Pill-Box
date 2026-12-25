@@ -1,7 +1,7 @@
 """ESP32 板载摄像头相关测试（离线）：RGB565 big-endian → PNG、snapshot、medicine_scan。
 
 - 全部使用合成帧；httpx.get 一律 monkeypatch（或 conftest 的 BOARD_URL=http://127.0.0.1:9），
-  不访问真实板子 192.168.43.10；
+  不访问真实板子 10.164.233.157；
 - TokenHub 走 mock（tokenhub_mock=True）或替换 client.vision，不访问外网、不使用真实 Key。
 """
 from __future__ import annotations
@@ -183,6 +183,49 @@ def test_rgb565be_to_png_horizontal_flip_only_reverses_columns():
     assert pixel_at(flipped_rows, 1, 0) == (255, 0, 0)
 
 
+def test_rgb565be_to_png_rotation_directions_and_shape():
+    # 2x2 帧：左上红、右上绿、左下蓝、右下白（大端）
+    values = [0xF800, 0x07E0, 0x001F, 0xFFFF]
+    raw = pack_be(values)
+
+    # 不旋转：宽高不变
+    _, _, rows0, _ = decode_png(gateway_app.rgb565be_to_png(raw, width=2, height=2))
+    assert pixel_at(rows0, 0, 0) == (255, 0, 0)
+    assert pixel_at(rows0, 1, 0) == (0, 255, 0)
+    assert pixel_at(rows0, 0, 1) == (0, 0, 255)
+    assert pixel_at(rows0, 1, 1) == (255, 255, 255)
+
+    # 顺时针 90：原来的左下角转到左上
+    png90 = gateway_app.rgb565be_to_png(raw, width=2, height=2, rotate=90)
+    w90, h90, rows90, _ = decode_png(png90)
+    assert (w90, h90) == (2, 2)
+    assert pixel_at(rows90, 0, 0) == (0, 0, 255)   # 原左下
+    assert pixel_at(rows90, 1, 0) == (255, 0, 0)   # 原左上
+    assert pixel_at(rows90, 0, 1) == (255, 255, 255)  # 原右下
+    assert pixel_at(rows90, 1, 1) == (0, 255, 0)   # 原右上
+
+    # 非正方形：90/270 输出宽高互换
+    raw23 = pack_be([0xF800] * 6)  # width=3,height=2
+    w2, h2, _, _ = decode_png(gateway_app.rgb565be_to_png(raw23, width=3, height=2, rotate=90))
+    assert (w2, h2) == (2, 3)
+    w3, h3, _, _ = decode_png(gateway_app.rgb565be_to_png(raw23, width=3, height=2, rotate=270))
+    assert (w3, h3) == (2, 3)
+
+    # 非法角度报错
+    with pytest.raises(ValueError):
+        gateway_app.rgb565be_to_png(raw, width=2, height=2, rotate=45)
+
+
+def test_normalize_board_rotate_defaults_and_validation():
+    assert gateway_app.normalize_board_rotate(None) == 90
+    assert gateway_app.normalize_board_rotate("") == 90
+    assert gateway_app.normalize_board_rotate("0") == 0
+    assert gateway_app.normalize_board_rotate("180") == 180
+    assert gateway_app.normalize_board_rotate("270") == 270
+    assert gateway_app.normalize_board_rotate("45") == 90   # 非法回落默认
+    assert gateway_app.normalize_board_rotate("abc") == 90
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -228,9 +271,9 @@ def _cfg_from_env(tmp_path, **overrides):
 def test_board_url_config_default_env_and_override(monkeypatch, tmp_path):
     monkeypatch.delenv("BOARD_URL", raising=False)
     cfg = _cfg_from_env(tmp_path)
-    assert gateway_app.DEFAULT_BOARD_URL == "http://192.168.43.10:8080"
+    assert gateway_app.DEFAULT_BOARD_URL == "http://10.164.233.157:8080"
     assert cfg.board_url == gateway_app.DEFAULT_BOARD_URL
-    assert gateway_app.board_frame_url(cfg.board_url) == "http://192.168.43.10:8080/frame.rgb565"
+    assert gateway_app.board_frame_url(cfg.board_url) == "http://10.164.233.157:8080/frame.rgb565"
 
     monkeypatch.setenv("BOARD_URL", "  http://192.0.2.10:8081/  ")
     assert _cfg_from_env(tmp_path).board_url == "http://192.0.2.10:8081"
@@ -263,16 +306,20 @@ def test_snapshot_returns_png_with_no_store_from_configured_board(make_config, r
     assert r.headers["content-type"] == "image/png"
     assert r.headers["cache-control"] == "no-store"
     assert r.content[:8] == PNG_SIGNATURE
-    assert r.content == gateway_app.rgb565be_to_png(raw, flip_horizontal=True)
+    assert r.content == gateway_app.rgb565be_to_png(raw, flip_horizontal=True, rotate=90)
     width, height, rows, _ = decode_png(r.content)
     assert (width, height) == (240, 240)
-    assert pixel_at(rows, 0, 0) == (0, 255, 0)  # 已翻正：原右上绿角到左上
+    # 已 flip + 顺时针 90°：四角重新映射
+    assert pixel_at(rows, 0, 0) == (255, 255, 255)
+    assert pixel_at(rows, 239, 0) == (0, 255, 0)
+    assert pixel_at(rows, 0, 239) == (0, 0, 255)
+    assert pixel_at(rows, 239, 239) == (255, 0, 0)
 
-    # 用 Config.board_url 拼地址（尾斜杠已规整）；超时约 4 秒；局域网直连不走系统代理
+    # 用 Config.board_url 拼地址（尾斜杠已规整）；超时 8 秒；局域网直连不走系统代理
     assert len(calls) == 1
     url, kwargs = calls[0]
     assert url == FRAME_URL
-    assert kwargs["timeout"] == 4.0
+    assert kwargs["timeout"] == 8.0
     assert kwargs["follow_redirects"] is False
     assert kwargs["trust_env"] is False
 
@@ -317,7 +364,7 @@ def test_snapshot_board_failures_return_502_json(client, monkeypatch, payload, s
     assert len(calls) == 1
     # 失败路径同样只用测试配置里的地址，不指向真实板子
     assert calls[0][0] == "http://127.0.0.1:9/frame.rgb565"
-    assert calls[0][1]["timeout"] == 4.0
+    assert calls[0][1]["timeout"] == 8.0
 
 
 # ---------------------------------------------------------------------------
@@ -346,12 +393,12 @@ def test_medicine_scan_with_mock_tokenhub_success_and_no_side_effects(make_confi
         # 不保存原图（SAVE_UPLOADS=0）
         assert not cfg.uploads_dir.exists()
 
-    assert len(calls) == 1 and calls[0][0] == FRAME_URL and calls[0][1]["timeout"] == 4.0
+    assert len(calls) == 1 and calls[0][0] == FRAME_URL and calls[0][1]["timeout"] == 8.0
 
 
 def test_medicine_scan_sends_generated_png_to_vision_and_returns_contract(make_config, run_gateway, monkeypatch):
     raw = make_frame()
-    expected_png = gateway_app.rgb565be_to_png(raw, flip_horizontal=True)
+    expected_png = gateway_app.rgb565be_to_png(raw, flip_horizontal=True, rotate=90)
     install_board(monkeypatch, payload=raw)
     cfg = make_config(board_url=BOARD_URL)
     seen: list[tuple[bytes, str]] = []

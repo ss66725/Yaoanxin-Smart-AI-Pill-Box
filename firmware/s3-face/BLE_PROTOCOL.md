@@ -1,11 +1,14 @@
 # Medbox-S3 BLE GATT 协议（M1 开发调试版）
 
+
+> **2026-12-25 10:15 归档状态**：用户已选择回退**纯 WiFi**；BLE 源码/固件/sdkconfig 存档在 [`archive_ble/`](archive_ble/README.md)，当前主固件不启用 BLE，也没有 `b/w` 串口命令。以下协议与实测记录仅保留供以后研究，不代表当前固件功能。
+
 > 适用工程：`s3-face/`（ESP32-S3-CAM N16R8，OV3660 + ST7789）。  
 > 文档日期：2026-12-24。本文档面向手机（Flutter）和 PC（Python Bleak）调试人员。  
 > **安全声明：M1 仅用于开发调试，不是量产安全方案。** 请先读第 6 节。
 >
-> **2026-12-25 00:45 状态（分时互斥固件已编译、待烧录）**：三合一同时常开因内部 SRAM 不足启动失败，已放弃；新固件每次启动只开一种无线栈——**默认 WiFi 模式**（本地人脸 + WiFi STA + HTTP 预览/上报，BLE 关闭），串口 `b` 持久化后重启进入 **BLE 后备模式**（本地人脸 + NimBLE，WiFi/HTTP 关闭），串口 `w` 切回 WiFi。实现与未完成的验收见 [`RADIO_MODE_DECISION.md`](RADIO_MODE_DECISION.md)。  
-> **历史实测（2026-12-25 00:30 BLE-only 临时固件）**：PC 扫描到 `Medbox-S3` → 连接 MTU 256 → 读 `0xFFF1` → 写 `0xFFF2` 校时 → 订阅 `0xFFF3` → **串口 `t`** 触发通知成功（`{"t":"face_checkin","event_id":1,...}`）。真实人脸触发 BLE 通知尚未单独复测；当前新互斥固件的 BLE 模式也尚未上板。
+> **2026-12-25 00:45 状态（分时互斥固件已编译、从未烧录，现已存档）**：三合一同时常开因内部 SRAM 不足启动失败，已放弃；当时的互斥固件每次启动只开一种无线栈——**默认 WiFi 模式**（本地人脸 + WiFi STA + HTTP 预览/上报，BLE 关闭），串口 `b` 持久化后重启进入 **BLE 后备模式**（本地人脸 + NimBLE，WiFi/HTTP 关闭），串口 `w` 切回 WiFi。**该固件最终没有烧录（板子未枚举串口），10:15 已回退纯 WiFi，源码/产物在 `archive_ble/`**；实现与未完成的验收见 [`RADIO_MODE_DECISION.md`](RADIO_MODE_DECISION.md)。  
+> **历史实测（2026-12-25 00:30 BLE-only 临时固件）**：PC 扫描到 `Medbox-S3` → 连接 MTU 256 → 读 `0xFFF1` → 写 `0xFFF2` 校时 → 订阅 `0xFFF3` → **串口 `t`** 触发通知成功（`{"t":"face_checkin","event_id":1,...}`）。真实人脸触发 BLE 通知尚未单独复测；**互斥固件的 BLE 模式从未烧录，已随 BLE 存档**。
 
 ## 1. 范围与实现状态
 
@@ -31,7 +34,7 @@
 | 计划（schedule）同步 | 无 | **TODO（M2）**；M1 没有计划特征或命令 |
 | NimBLE LE Secure Connections、绑定、写入/读取权限 | 无，裸露 GATT | **TODO（M2）**；M1 不加密、不配对、不绑定 |
 
-> **仓库现状（2026-12-25 00:45）**：`main/ble_service.c/.h` 为 NimBLE GATT 实现；`main/link_mode.cpp` 与 `app_main.cpp` 改为 **WiFi/BLE 二选一**（每次只启动一个无线栈），`checkin_app.cpp` 只调用当前模式的上报函数：WiFi → `checkin_net_report_face()`，BLE → `ble_report_face()`，不会同时发。`sdkconfig` 已启用 NimBLE 并把 host 内存放 PSRAM，单连接、首选 ATT MTU 256。串口 `b`/`w` 写 NVS 后重启切换；默认 WiFi。最新 `build-mode-switch.log` 编译通过（0x4bffd0），**尚未烧录/实板验证该互斥固件**；不要把它和旧的 `S3_BLE_ONLY_TEST` 临时版或失败的三合一组合混淆。
+> **仓库现状（2026-12-25 10:15 起）**：BLE 已整体移到 [`archive_ble/`](archive_ble/README.md)——`ble_service.c/.h`、`link_mode.cpp/.h`、启用 NimBLE 的 `sdkconfig.ble-enabled` 和互斥固件产物都在那里；**`main/` 里没有 BLE/模式切换源码，`main/CMakeLists.txt` 也不链接 `bt`，串口没有 `b`/`w` 命令**。当前主固件是纯 WiFi（本地人脸 + HTTP 预览/上报），`sdkconfig` 中 `CONFIG_BT_ENABLED`/`CONFIG_BT_NIMBLE_ENABLED` 均关闭。互斥固件（`build-mode-switch.log`，0x4bffd0）**从未烧录/实板验证**；不要把它和旧的 `S3_BLE_ONLY_TEST` 临时版或失败的三合一组合混淆。
 
 ## 2. 角色与 UUID
 
@@ -93,7 +96,7 @@ UTF-8 JSON 对象，典型值（约 114 字节）：
 UTF-8 JSON 对象，**单行**（约 91 字节）：
 
 ```json
-{"t":"face_checkin","event_id":1,"ts":1790000000,"face_id":1,"name":"DEMO USER 1","sim":0.60}
+{"t":"face_checkin","event_id":1,"ts":1790000000,"face_id":1,"name":"TAN BOWEN","sim":0.60}
 ```
 
 | 字段 | 类型 | 含义 |
@@ -102,7 +105,7 @@ UTF-8 JSON 对象，**单行**（约 91 字节）：
 | `event_id` | integer | 事件序号，样例 `1`；重启/溢出后是否归零未约定，不能当跨重启唯一 ID |
 | `ts` | integer | 设备生成事件时的 Unix epoch 秒（来自设备时钟；未校时可能不准，不是手机接收时间） |
 | `face_id` | integer | 已录入人脸的 ID，样例 `1`；当前固件支持 ID 1–5 |
-| `name` | string | 姓名标签，样例 `DEMO USER 1`；当前固件为 ASCII/拼音固定映射，显示不要假定一定是英文 |
+| `name` | string | 姓名标签，样例 `TAN BOWEN`；当前固件为 ASCII/拼音固定映射，显示不要假定一定是英文 |
 | `sim` | number | 人脸相似度，JSON 数字，样例 `0.60`；可能是 `0.6` 等等价格式，不是字符串或百分比 |
 
 语义与边界：
@@ -140,7 +143,7 @@ UTF-8 JSON 对象，**单行**（约 91 字节）：
 4) 写 0xFFF2    "1790000000"（等价可选格式："TIME 1790000000"）→ GATT 写成功
 5) 订阅 0xFFF3  start_notify / 开启通知成功（CCCD 写入完成）
 6) 人脸识别     通知：{"t":"face_checkin","event_id":1,"ts":1790000000,
-                 "face_id":1,"name":"DEMO USER 1","sim":0.60}
+                 "face_id":1,"name":"TAN BOWEN","sim":0.60}
 7) 断线         订阅失效；若期间有 2 条新事件，设备只保留最新 1 条
 8) 重连         重新扫描→连接→读 0xFFF1→读 0xFFF3（仅最新一条）→重新订阅 0xFFF3
 ```
@@ -202,7 +205,7 @@ UTF-8 JSON 对象，**单行**（约 91 字节）：
 
 **联调前需与固件确认的点（M1 文本未完全规定）：**
 
-1. `ble_service.c` 的广播、`FFF1/FFF2/FFF3` 读写与通知、MTU 256 已在 **BLE-only 临时固件** + PC 工具上实测；**真实人脸触发 BLE 通知**和**新 WiFi/BLE 互斥固件的 BLE 模式**尚未实测。
+1. `ble_service.c` 的广播、`FFF1/FFF2/FFF3` 读写与通知、MTU 256 已在 **BLE-only 临时固件** + PC 工具上实测；**真实人脸触发 BLE 通知**和**WiFi/BLE 互斥固件的 BLE 模式**从未实测（该固件未烧录，已存档）。当前主固件是纯 WiFi，**这些特性都不在交付固件里**。
 2. 当前固件 `0xFFF2` 为带响应 WRITE（`BLE_GATT_CHR_F_WRITE`）；解析失败、epoch ≤ 0 或 `settimeofday` 失败会返回 ATT 错误，没有独立的应用层错误码。确认 Flutter 端如何提示 GATT 写错误。
 3. Device Info（约 114 字节）和 Event（约 91 字节）依赖 ATT MTU 大于约 117 字节才能完整传输；当前 `CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256`，实际值由 Central 协商，必须确认不会截断。
 4. 当前固件 `event_id` 首次为 1、重启归零；空槽 READ 返回 `{"t":"none"}`；`UNKNOWN` 不产生事件；`CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1`，按单 Central 使用。
@@ -214,4 +217,4 @@ UTF-8 JSON 对象，**单行**（约 91 字节）：
 - `tools/ble_medbox.py`：PC 端 Bleak 测试脚本，子命令 `scan`/`info`/`time`/`listen`/`test`；不硬编码设备 MAC，默认按名称 `Medbox-S3` 扫描，也支持 `--address` 直连。
 - `tools/requirements.txt`：`bleak>=0.22`。
 - `tools/README.md`：Windows 下三步运行命令与蓝牙排错。
-- 本文档与脚本不修改、也不代表已经修改 `s3-face/main` 或网关代码；固件实际行为以联调结果为准。
+- 本文档与脚本不修改、也不代表已经修改 `s3-face/main` 或网关代码；BLE 源码在 `archive_ble/`，当前 `main/` 无 BLE。固件实际行为以联调结果为准。

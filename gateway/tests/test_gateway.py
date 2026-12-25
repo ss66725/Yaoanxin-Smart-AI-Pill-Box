@@ -713,12 +713,12 @@ def test_no_key_in_any_response(client, placeholder_key):
 def test_face_checkin_recorded_without_taken_event(client):
     r = client.post(
         "/api/device/checkin",
-        json={"device_id": "medbox-01", "face_id": 1, "name": "DEMO USER 1", "similarity": 0.6},
+        json={"device_id": "medbox-01", "face_id": 1, "name": "TAN BOWEN", "similarity": 0.6},
     )
     assert r.status_code == 200
     item = r.json()["item"]
     assert item["device_id"] == "medbox-01"
-    assert item["face_id"] == 1 and item["name"] == "DEMO USER 1"
+    assert item["face_id"] == 1 and item["name"] == "TAN BOWEN"
     assert abs(item["similarity"] - 0.6) < 1e-6 and item["created_at"]
 
     # 人脸打卡独立存储：不会伪造“已服用”的用药事件

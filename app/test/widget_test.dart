@@ -187,6 +187,17 @@ class _FakeGateway {
       });
     }
 
+    if (path == '/api/camera/snapshot.png') {
+      // 1x1 透明 PNG（合法 PNG 头），足够验证 Image.memory 能显示。
+      return http.Response.bytes(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        ),
+        200,
+        headers: <String, String>{'content-type': 'image/png'},
+      );
+    }
+
     if (path == '/api/users') {
       if (method == 'GET') {
         return _json(<String, dynamic>{
@@ -843,6 +854,9 @@ void main() {
       250,
       scrollable: find.byType(Scrollable).first,
     );
+    // 首页新增三仓/温湿度卡片后整体变长，确保按钮真的在视口内再点。
+    await tester.ensureVisible(find.byKey(const Key('home_chat_button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('home_chat_button')));
     await tester.pumpAndSettle();
     expect(find.textContaining('当前用药人：李四'), findsOneWidget);
@@ -1248,5 +1262,83 @@ void main() {
     );
     expect(find.byKey(const Key('summary_disclaimer')), findsOneWidget);
     expect(find.textContaining('不构成诊断或用药建议'), findsOneWidget);
+  });
+
+  testWidgets('摄像头预览按需打开：首页默认不请求，离开/暂停后停止取帧', (WidgetTester tester) async {
+    final env = await _pumpApp(tester);
+    int snapshotCalls() => env.gateway.calls
+        .where((String c) => c == 'GET /api/camera/snapshot.png')
+        .length;
+
+    // 首页默认不打开预览：没有任何 camera snapshot 请求。
+    expect(snapshotCalls(), 0);
+
+    final entry = find.byKey(const Key('home_camera_preview_button'));
+    await tester.scrollUntilVisible(
+      entry,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(entry);
+    await tester.pumpAndSettle();
+    await tester.tap(entry);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('ESP32 实时预览'), findsOneWidget);
+    expect(snapshotCalls(), 1);
+    expect(find.byKey(const Key('camera_snapshot_image')), findsOneWidget);
+    // 只取预览图，不调用识药模型（没有 /api/device/medicine_scan 等额外请求）。
+    expect(
+      env.gateway.calls.where((String c) => c.contains('medicine_scan')),
+      isEmpty,
+    );
+
+    // 上一张完成后约 3 秒才取下一张。
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(snapshotCalls(), 2);
+
+    // App 切到后台时停止自动取帧；回到前台后立即恢复。
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    expect(snapshotCalls(), 2);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(snapshotCalls(), 3);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(snapshotCalls(), 4);
+
+    // 暂停后不再自动取帧。
+    await tester.tap(find.byKey(const Key('camera_pause_button')));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    expect(snapshotCalls(), 4);
+    expect(find.textContaining('已暂停'), findsOneWidget);
+
+    // 暂停时手动刷新只取一张，并保持暂停（不会重新自动轮询）。
+    await tester.tap(find.byKey(const Key('camera_refresh_button')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(snapshotCalls(), 5);
+    await tester.pump(const Duration(seconds: 5));
+    expect(snapshotCalls(), 5);
+
+    // 继续预览会立刻刷新并恢复每张完成后再等 3 秒的节拍。
+    await tester.tap(find.byKey(const Key('camera_pause_button')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(snapshotCalls(), 6);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(snapshotCalls(), 7);
+
+    // 离开预览页后停止，不再请求摄像头快照。
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    final afterBack = snapshotCalls();
+    await tester.pump(const Duration(seconds: 5));
+    expect(snapshotCalls(), afterBack);
   });
 }

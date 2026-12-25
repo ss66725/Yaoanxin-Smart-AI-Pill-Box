@@ -37,7 +37,7 @@ python -m venv .venv
 监听期间让已录入人脸正对摄像头完成一次识别，应看到类似输出：
 
 ```text
-[notify 22:10:03] {"t":"face_checkin","event_id":1,"ts":1790000000,"face_id":1,"name":"DEMO USER 1","sim":0.60}
+[notify 22:10:03] {"t":"face_checkin","event_id":1,"ts":1790000000,"face_id":1,"name":"TAN BOWEN","sim":0.60}
 ```
 
 ## 子命令与常用参数

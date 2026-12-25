@@ -14,18 +14,12 @@
 static const char *TAG = "CHECKIN_NET";
 
 // All three devices join the same 2.4 GHz phone hotspot. The board is a WiFi
-// station; the PC (same hotspot) runs gateway and owns the LAN IP below.
-// Copy main/dev_config.example.h -> main/dev_config.h and fill in local values.
-// dev_config.h is ignored so real credentials never enter the repository.
-#if __has_include("dev_config.h")
-#include "dev_config.h"
-#else
-#warning "main/dev_config.h missing: copy dev_config.example.h and fill in local WiFi/gateway values"
-#define MEDBOX_WIFI_SSID "YOUR_2G4_HOTSPOT_SSID"
-#define MEDBOX_WIFI_PASSWORD "YOUR_HOTSPOT_PASSWORD"
-#define MEDBOX_GATEWAY_URL "http://192.168.43.100:8000/api/device/checkin"
+// station; the PC (same hotspot) runs medbox-gateway and owns this LAN IP.
+#define MEDBOX_WIFI_SSID "OnePlus Turbo 6 5ACE"
+#define MEDBOX_WIFI_PASSWORD "12345679"
+#define MEDBOX_GATEWAY_BASE "http://10.164.233.166:8000"
+#define MEDBOX_GATEWAY_URL MEDBOX_GATEWAY_BASE "/api/device/checkin"
 #define MEDBOX_DEVICE_ID "medbox-01"
-#endif
 
 static esp_netif_t *s_sta_netif = nullptr;
 static bool s_started = false;
@@ -62,6 +56,16 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_connected = true;
         log_ip_status();
     }
+}
+
+const char *checkin_net_base_url()
+{
+    return MEDBOX_GATEWAY_BASE;
+}
+
+bool checkin_net_connected()
+{
+    return s_connected;
 }
 
 void checkin_net_log_status()

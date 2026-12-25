@@ -44,6 +44,11 @@ MOCK_VISION_JSON = json.dumps(MOCK_VISION_MEDICINE, ensure_ascii=False)
 MOCK_ASR_TEXT = "该吃药了，阿司匹林一片。"
 MOCK_CHAT_REPLY = "（演示模式）我暂时只能做提醒和记录，用药问题请咨询医生或药师。"
 
+# PCM 输出（给 ESP32 MAX98357 直接 I2S 播放）：16-bit 小端、单声道；采样率只支持这三个。
+PCM_SAMPLE_RATES = (8000, 16000, 24000)
+DEFAULT_TTS_PCM_SAMPLE_RATE = 16000
+MOCK_TTS_PCM_SECONDS = 0.6
+
 # 0.6 秒静音 MP3（ffmpeg 生成，16kHz 单声道 24kbps），mock TTS 用它保证 audio_url 可被播放/下载。
 MOCK_TTS_MP3_B64 = (
     "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjYyLjEyLjEwMgAAAAAAAAAAAAAA//NYwAAAAAAAAAAAAEluZm8AAAAPAAAAEwAACLgA"
@@ -83,6 +88,30 @@ MOCK_TTS_MP3_B64 = (
 # ---------------------------------------------------------------------------
 # 通用小工具
 # ---------------------------------------------------------------------------
+def normalize_pcm_sample_rate(value: Any) -> int:
+    """PCM 采样率只接受 8000/16000/24000；其它值（含非法输入）回落到 16000。"""
+    try:
+        rate = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TTS_PCM_SAMPLE_RATE
+    return rate if rate in PCM_SAMPLE_RATES else DEFAULT_TTS_PCM_SAMPLE_RATE
+
+
+def mock_pcm_silence(
+    sample_rate: Any = DEFAULT_TTS_PCM_SAMPLE_RATE,
+    *,
+    seconds: float = MOCK_TTS_PCM_SECONDS,
+) -> bytes:
+    """生成合法的 16-bit 单声道静音 PCM（s16le），供 mock 模式下板子/前端联调。"""
+    rate = normalize_pcm_sample_rate(sample_rate)
+    try:
+        duration = max(0.01, float(seconds))
+    except (TypeError, ValueError):
+        duration = MOCK_TTS_PCM_SECONDS
+    frames = max(1, int(rate * duration))
+    return b"\x00\x00" * frames
+
+
 def env_bool(name: str, default: bool, env: Optional[Mapping[str, str]] = None) -> bool:
     raw = (env if env is not None else os.environ).get(name)
     if raw is None:
@@ -522,6 +551,77 @@ class TokenHubClient:
         if download_error:
             return {"ok": False, "error": download_error}
         return {"ok": True, "audio": audio}
+
+    # ---- 语音合成（PCM，给 ESP32 MAX98357 直接播放） ------------------------------
+    def tts_pcm(
+        self,
+        text: str,
+        voice_id: Optional[int] = None,
+        sample_rate: Any = DEFAULT_TTS_PCM_SAMPLE_RATE,
+    ) -> dict:
+        """请求 output_format="pcm" 的原始音频，返回 {"ok": True, "audio": bytes}。
+
+        与 tts()（mp3 + audio_url 下载）分开：PCM 是裸 16-bit 单声道数据，板子直接喂 I2S。
+        上游既可能给 data.audio_url（临时链接），也可能直接给 base64（data.audio），两者都兼容。
+        """
+        rate = normalize_pcm_sample_rate(sample_rate)
+        if self.config.mock:
+            return {"ok": True, "audio": mock_pcm_silence(rate)}
+        try:
+            vid = int(voice_id if voice_id is not None else self.config.tts_voice_id)
+        except (TypeError, ValueError):
+            vid = self.config.tts_voice_id
+        payload = {
+            "model": self.config.tts_model,
+            "text": text,
+            "voice_setting": {"voice_id": vid, "speed": 1, "volume": 0},
+            "audio_setting": {"sample_rate": rate},
+            "output_format": "pcm",
+        }
+        data, error = self._post("/tenlai/ttsproxy/text_to_voice", self.config.tts_key, payload)
+        if error:
+            return {"ok": False, "error": error}
+        assert data is not None
+        api_error = self._api_error(data)
+        if api_error:
+            return {"ok": False, "error": f"TokenHub 返回错误：{self.redact(api_error)}"}
+        audio, audio_error = self._extract_tts_audio(data)
+        if audio_error:
+            return {"ok": False, "error": audio_error}
+        assert audio is not None
+        return {"ok": True, "audio": audio}
+
+    def _extract_tts_audio(self, data: dict) -> tuple[Optional[bytes], Optional[str]]:
+        """从 TTS 响应里取音频字节：优先 data.audio_url 下载，其次 data.audio 的 base64。"""
+        body = data.get("data")
+        audio_url: Any = None
+        inline: Optional[str] = None
+        if isinstance(body, dict):
+            audio_url = body.get("audio_url")
+            for key in ("audio", "audio_base64", "audio_data"):
+                value = body.get(key)
+                if isinstance(value, str) and value.strip():
+                    inline = value.strip()
+                    break
+        if isinstance(audio_url, str) and audio_url.strip():
+            url = audio_url.strip()
+            if not (url.startswith("https://") or url.startswith("http://")):
+                return None, "TTS 返回的 audio_url 不是 http(s) 地址"
+            return self._download(url)
+        if inline:
+            encoded = inline
+            if encoded.startswith("data:"):
+                _, _, encoded = encoded.partition(",")
+            try:
+                raw = base64.b64decode(encoded, validate=False)
+            except (ValueError, TypeError):
+                return None, "TTS 返回的 base64 音频无法解码"
+            if not raw:
+                return None, "TTS 返回的音频为空"
+            if len(raw) > MAX_AUDIO_DOWNLOAD_BYTES:
+                return None, "TTS 音频过大，已放弃接收"
+            return raw, None
+        return None, "TTS 返回格式异常：缺少 data.audio_url 或 data.audio"
 
     def _download(self, url: str) -> tuple[Optional[bytes], Optional[str]]:
         """下载 TTS 音频（音频地址可能是带签名的临时链接，不发 Authorization）。"""

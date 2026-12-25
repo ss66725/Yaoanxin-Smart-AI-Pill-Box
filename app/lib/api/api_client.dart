@@ -45,8 +45,19 @@ class ApiClient {
       _client = client ?? http.Client();
 
   static const Duration requestTimeout = Duration(seconds: 60);
+  static const Duration snapshotTimeout = Duration(seconds: 12);
   static const int maxVisionBytes = 8 * 1024 * 1024;
   static const int defaultUserId = 1;
+  static const List<int> _pngSignature = <int>[
+    0x89,
+    0x50,
+    0x4E,
+    0x47,
+    0x0D,
+    0x0A,
+    0x1A,
+    0x0A,
+  ];
 
   String _baseUrl;
   final http.Client _client;
@@ -201,6 +212,83 @@ class ApiClient {
   }
 
   // ---------------------------------------------------------------------------
+  // ESP32 摄像头：按需取当前一帧（网关把板子 240x240 RGB565 转成 PNG）
+  // ---------------------------------------------------------------------------
+
+  /// 读取电脑网关的 `GET /api/camera/snapshot.png`。
+  ///
+  /// 只应在用户主动打开预览、且页面可见时调用；返回一帧 PNG 字节。
+  /// 网关 502（板子不在线/超时）或内容不是 PNG 时抛 [ApiException]。
+  Future<Uint8List> fetchCameraSnapshot() async {
+    final uri = _uri('/api/camera/snapshot.png', <String, String>{
+      't': '${DateTime.now().millisecondsSinceEpoch}',
+    });
+    final http.Response response;
+    try {
+      response = await _client
+          .get(uri, headers: const <String, String>{'Accept': 'image/png'})
+          .timeout(snapshotTimeout);
+    } on TimeoutException {
+      throw ApiException(
+        '读取摄像头画面超时（${snapshotTimeout.inSeconds} 秒）：请确认开发板已在线、电脑网关已启动，手机与电脑在同一 WiFi/热点。',
+      );
+    } on HandshakeException {
+      throw ApiException('HTTPS 握手失败：本演示网关是 http，请检查网关地址是否误填成 https://。');
+    } on SocketException catch (e) {
+      throw ApiException(
+        '无法连接网关 $_baseUrl（${e.osError?.message ?? e.message}）：请确认手机与电脑在同一 WiFi/热点、地址中的电脑 IP 正确、网关已启动且防火墙放行 8000 端口。',
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException(
+        '无法连接网关 $_baseUrl（${e.message}）：请确认手机与电脑在同一 WiFi/热点、地址中的电脑 IP 正确、网关已启动且防火墙放行 8000 端口。',
+      );
+    } on ArgumentError catch (e) {
+      throw ApiException('网关地址无效：${e.message}。请到“设置”页检查网关地址。');
+    } on FormatException {
+      throw ApiException('网关地址格式不正确：$_baseUrl。请到“设置”页检查网关地址。');
+    } catch (e) {
+      throw ApiException('读取摄像头画面失败：$e');
+    }
+
+    final status = response.statusCode;
+    final bytes = response.bodyBytes;
+    if (status < 200 || status >= 300) {
+      String? detail;
+      final text = utf8.decode(bytes, allowMalformed: true);
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is Map) {
+          detail = _errorText(Map<String, dynamic>.from(decoded));
+        }
+      } catch (_) {
+        // 非 JSON 错误体，只保留状态码即可。
+      }
+      throw ApiException(
+        '读取摄像头画面失败（HTTP $status）${detail == null || detail.isEmpty ? '' : '：$detail'}',
+        statusCode: status,
+        raw: detail == null ? text : null,
+      );
+    }
+
+    var isPng = bytes.length >= _pngSignature.length;
+    if (isPng) {
+      for (var i = 0; i < _pngSignature.length; i++) {
+        if (bytes[i] != _pngSignature[i]) {
+          isPng = false;
+          break;
+        }
+      }
+    }
+    if (!isPng) {
+      throw ApiException(
+        '读取摄像头画面失败：网关返回的不是 PNG 图片。请确认地址和端口指向 medbox-gateway，且板子预览接口可用。',
+        statusCode: status,
+      );
+    }
+    return bytes;
+  }
+
+  // ---------------------------------------------------------------------------
   // 1. 健康检查
   // ---------------------------------------------------------------------------
 
@@ -324,6 +412,44 @@ class ApiClient {
     if (id is num) return id.toInt();
     if (id is String) return int.tryParse(id);
     return null;
+  }
+
+  /// POST /api/device/servo：把“打开/关闭某个药仓”的命令加入网关队列。
+  ///
+  /// 只入队，命令由设备轮询执行；真实开合状态要等 `GET /api/dashboard` 的
+  /// `servo_states` 更新（App 不本地假装已打开）。成功返回 command_id。
+  Future<int> commandServo({
+    required int slot,
+    required String action,
+  }) async {
+    if (slot < 1 || slot > 3) {
+      throw ApiException('开合药仓失败：仓位编号只能是 1（左仓）、2（中仓）、3（右仓）。');
+    }
+    if (action != 'open' && action != 'close') {
+      throw ApiException('开合药仓失败：动作只能是 open（打开）或 close（关闭）。');
+    }
+    final data = await _send(
+      () => _client.post(
+        _uri('/api/device/servo'),
+        headers: _jsonHeaders,
+        body: jsonEncode(<String, dynamic>{'slot': slot, 'action': action}),
+      ),
+      action: '开合药仓',
+    );
+    if (data['ok'] != true) {
+      throw ApiException(
+        '开合药仓失败：网关未确认命令已入队（ok 不是 true）。',
+        raw: jsonEncode(data),
+      );
+    }
+    final commandId = _intOrNull(data['command_id']);
+    if (commandId == null) {
+      throw ApiException(
+        '开合药仓失败：网关响应缺少 command_id，无法确认命令已入队。',
+        raw: jsonEncode(data),
+      );
+    }
+    return commandId;
   }
 
   // ---------------------------------------------------------------------------

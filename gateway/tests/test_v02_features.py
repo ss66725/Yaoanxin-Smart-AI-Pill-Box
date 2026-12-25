@@ -184,15 +184,14 @@ def test_scheduler_generates_reminders_for_all_users(client):
     mom = add_user(client)
     u1 = db.add_medicine(cfg.db_path, name="用户1的药", times=["09:00"], user_id=1)
     u2 = db.add_medicine(cfg.db_path, name="妈妈的药", times=["09:00"], user_id=mom["id"])
-    # Use today's date so the dashboard's "today" window does not make this
-    # deterministic scheduler test expire after 2026-12-24.
-    now = datetime.now().astimezone().replace(hour=9, minute=0, second=30, microsecond=0)
     created = scheduler.run_due_reminders(
         cfg.db_path,
         tts=lambda text: {"ok": True, "audio": b"x"},
         store_audio=lambda audio: "/api/audio/x.mp3",
         text_builder=lambda med: f"该吃药了，{med['name']}。",
-        now=now,
+        # Use today's local date: dashboard.due_reminders filters by today,
+        # so a fixed 2026-12-24 date breaks the test after midnight.
+        now=datetime.now().astimezone().replace(hour=9, minute=0, second=30, microsecond=0),
     )
     assert {item["user_id"] for item in created} == {1, mom["id"]}
     assert {item["medicine_id"] for item in created} == {u1["id"], u2["id"]}

@@ -81,6 +81,11 @@ os.environ.update(
         "SAVE_UPLOADS": "0",
         "SCHEDULER_ENABLED": "0",       # 单测默认不启动到点提醒后台循环；调度测试显式开启/直接调函数
         "DB_PATH": str(_BOOT_DIR / "boot.db"),
+        # DHT11 阈值钉死成代码默认值：本机 .env 里若写了自定义阈值，也不影响断言
+        "ENV_TEMP_MIN_C": "2",
+        "ENV_TEMP_MAX_C": "30",
+        "ENV_HUMIDITY_MIN_PCT": "20",
+        "ENV_HUMIDITY_MAX_PCT": "70",
         # 指向不可达的本地端口：即使某处漏了 mock 标志，也只会立刻失败，不会打到真实服务
         "TOKENHUB_BASE_URL": "http://127.0.0.1:9/v1",
         "TOKENHUB_API_KEY": PLACEHOLDER_KEY,

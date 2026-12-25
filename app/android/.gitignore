@@ -1,6 +1,8 @@
-# Keep Gradle wrapper (gradlew, gradlew.bat, gradle-wrapper.jar) committed for reproducible builds.
+gradle-wrapper.jar
 /.gradle
 /captures/
+/gradlew
+/gradlew.bat
 /local.properties
 GeneratedPluginRegistrant.java
 .cxx/

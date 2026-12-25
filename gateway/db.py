@@ -5,6 +5,8 @@
 - 表：medicines / events / device_state / commands（见 API_CONTRACT.md）。
 - P1 增强表 scheduled_reminders：到点自动提醒（pending/acked），不修改既有表结构；
   旧库启动时由 `CREATE TABLE IF NOT EXISTS` 自动补建。
+- 三仓舵机/环境/幂等表：servo_states、environment_readings、environment_alerts、device_requests；
+  commands 另补 payload 列（旧库由 `_ensure_column` 自动 ALTER TABLE 迁移）。
 - 时间戳统一用带本地时区偏移的 ISO 8601 字符串，例如 2026-12-23T23:20:00+08:00。
 """
 from __future__ import annotations
@@ -14,7 +16,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Sequence
 
 EVENT_TYPES = ("taken", "missed", "reminder", "opened")
 DEVICE_ID_DEFAULT = "medbox-01"
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS commands (
     status       TEXT    NOT NULL DEFAULT 'pending',
     reason       TEXT,
     medicine_id  INTEGER,
+    payload      TEXT,
     created_at   TEXT    NOT NULL,
     delivered_at TEXT
 );
@@ -92,15 +95,54 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     content    TEXT    NOT NULL,
     created_at TEXT    NOT NULL
 );
+CREATE TABLE IF NOT EXISTS servo_states (
+    device_id  TEXT    NOT NULL,
+    slot       INTEGER NOT NULL,
+    state      TEXT    NOT NULL DEFAULT 'closed' CHECK (state IN ('open', 'closed')),
+    angle      INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL,
+    PRIMARY KEY (device_id, slot)
+);
+CREATE TABLE IF NOT EXISTS environment_readings (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id    TEXT    NOT NULL,
+    temp_c       REAL    NOT NULL,
+    humidity_pct REAL    NOT NULL,
+    created_at   TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS environment_alerts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id    TEXT    NOT NULL,
+    kind         TEXT    NOT NULL CHECK (kind IN ('alert', 'recovered')),
+    temp_c       REAL,
+    humidity_pct REAL,
+    reasons      TEXT    NOT NULL DEFAULT '[]',
+    created_at   TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_requests (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id  TEXT    NOT NULL,
+    request_id TEXT    NOT NULL,
+    kind       TEXT    NOT NULL DEFAULT 'confirm_taken',
+    response   TEXT    NOT NULL,
+    created_at TEXT    NOT NULL,
+    UNIQUE (device_id, request_id)
+);
 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events (created_at);
 CREATE INDEX IF NOT EXISTS idx_commands_pending ON commands (device_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_due ON scheduled_reminders (status, scheduled_for);
 CREATE INDEX IF NOT EXISTS idx_face_checkins_created_at ON face_checkins (created_at);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_user ON chat_messages (user_id, id);
+CREATE INDEX IF NOT EXISTS idx_environment_readings_device ON environment_readings (device_id, id);
+CREATE INDEX IF NOT EXISTS idx_environment_alerts_device ON environment_alerts (device_id, id);
 """
 
 DEFAULT_USER_ID = 1
 DEFAULT_USER_NAME = "默认用户"
+SERVO_SLOTS = (1, 2, 3)
+ENVIRONMENT_ALERT_KINDS = ("alert", "recovered")
+# 环境读数可能每 2 秒一条：只保留每台设备最近 N 条（latest 与告警记录不受影响）。
+ENVIRONMENT_KEEP_READINGS = 5000
 
 
 def now_iso() -> str:
@@ -144,6 +186,8 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "events", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
     _ensure_column(conn, "events", "medicine_name", "medicine_name TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "commands", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
+    # v0.3：三仓舵机/语音等命令的附加参数（JSON 文本）；旧库没有这一列，自动补。
+    _ensure_column(conn, "commands", "payload", "payload TEXT")
     _ensure_column(conn, "scheduled_reminders", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
     now = now_iso()
     conn.execute(
@@ -292,8 +336,67 @@ def _command_from_row(row: sqlite3.Row) -> dict:
         "status": row["status"],
         "reason": row["reason"],
         "medicine_id": row["medicine_id"],
+        "payload": _parse_payload(row["payload"]) if "payload" in row.keys() else None,
         "created_at": row["created_at"],
         "delivered_at": row["delivered_at"],
+    }
+
+
+def _parse_payload(raw: Any) -> Optional[dict]:
+    """commands.payload 是 JSON 文本；NULL/损坏/非对象一律当作“没有附加参数”。"""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _servo_state_from_row(row: sqlite3.Row) -> dict:
+    return {
+        "device_id": row["device_id"],
+        "slot": int(row["slot"]),
+        "state": row["state"],
+        "angle": int(row["angle"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _environment_reading_from_row(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "device_id": row["device_id"],
+        "temp_c": float(row["temp_c"]),
+        "humidity_pct": float(row["humidity_pct"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _environment_alert_from_row(row: sqlite3.Row) -> dict:
+    try:
+        reasons = json.loads(row["reasons"] or "[]")
+    except (TypeError, ValueError):
+        reasons = []
+    if not isinstance(reasons, list):
+        reasons = []
+    kind = row["kind"]
+    reason_texts = [str(item) for item in reasons]
+    # message 只是给页面直接显示用的合并文案：告警带原因，恢复固定一句。
+    message = "；".join(reason_texts) if kind == "alert" and reason_texts else (
+        "环境已恢复正常" if kind == "recovered" else "环境超出设定范围"
+    )
+    return {
+        "id": row["id"],
+        "device_id": row["device_id"],
+        "kind": kind,
+        "temp_c": None if row["temp_c"] is None else float(row["temp_c"]),
+        "humidity_pct": None if row["humidity_pct"] is None else float(row["humidity_pct"]),
+        "reasons": reason_texts,
+        "message": message,
+        "created_at": row["created_at"],
     }
 
 
@@ -685,31 +788,46 @@ def add_command(
     cmd: str = "open",
     reason: Optional[str] = None,
     medicine_id: Optional[int] = None,
+    payload: Optional[dict] = None,
     created_at: Optional[str] = None,
 ) -> dict:
+    """入队一条设备命令；payload 是给舵机等命令用的附加参数（存 JSON 文本）。"""
     created = created_at or now_iso()
+    payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True) if payload is not None else None
     with connection(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO commands (device_id, user_id, cmd, status, reason, medicine_id, created_at) "
-            "VALUES (?, ?, ?, 'pending', ?, ?, ?)",
-            (device_id, int(user_id), cmd, reason, medicine_id, created),
+            "INSERT INTO commands (device_id, user_id, cmd, status, reason, medicine_id, payload, created_at) "
+            "VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)",
+            (device_id, int(user_id), cmd, reason, medicine_id, payload_json, created),
         )
         cmd_id = cur.lastrowid
         row = conn.execute("SELECT * FROM commands WHERE id = ?", (cmd_id,)).fetchone()
     return _command_from_row(row)
 
 
-def claim_next_command(db_path: Any, device_id: str = DEVICE_ID_DEFAULT) -> Optional[dict]:
+def claim_next_command(
+    db_path: Any,
+    device_id: str = DEVICE_ID_DEFAULT,
+    *,
+    only_cmds: Optional[Sequence[Any]] = None,
+) -> Optional[dict]:
     """取最老的一条 pending 命令并标记为 delivered；没有则返回 None。
 
     用 BEGIN IMMEDIATE 保证多个轮询者（mock 循环 / S3 真机）不会拿到同一条命令。
+    only_cmds 限定只领取某些 cmd（mock 设备传 ("open",)，避免吞掉舵机等命令）。
     """
+    where = "device_id = ? AND status = 'pending'"
+    params: list[Any] = [device_id]
+    cmds = tuple(str(item) for item in (only_cmds or ()) if str(item or "").strip())
+    if cmds:
+        where += " AND cmd IN (" + ", ".join("?" for _ in cmds) + ")"
+        params.extend(cmds)
     conn = _connect(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT * FROM commands WHERE device_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 1",
-            (device_id,),
+            f"SELECT * FROM commands WHERE {where} ORDER BY id ASC LIMIT 1",
+            tuple(params),
         ).fetchone()
         if row is None:
             conn.execute("COMMIT")
@@ -864,6 +982,235 @@ def list_due_reminders(db_path: Any, day: Optional[str] = None, *, user_id: int 
         item["name"] = row["name"] or ""
         items.append(item)
     return items
+
+
+# ---------------------------------------------------------------------------
+# 三仓舵机状态（左/中/右独立；设备上报，非命令）
+# ---------------------------------------------------------------------------
+def upsert_servo_state(
+    db_path: Any,
+    *,
+    device_id: str,
+    slot: int,
+    state: str,
+    angle: int,
+    updated_at: Optional[str] = None,
+) -> dict:
+    """按 (device_id, slot) 覆盖写入舵机状态；未上报的仓不写入（由接口层补默认值）。"""
+    if state not in ("open", "closed"):
+        raise ValueError("舵机状态只能是 open 或 closed")
+    stamp = updated_at or now_iso()
+    with connection(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO servo_states (device_id, slot, state, angle, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (device_id, int(slot), state, int(angle), stamp),
+        )
+        row = conn.execute(
+            "SELECT * FROM servo_states WHERE device_id = ? AND slot = ?",
+            (device_id, int(slot)),
+        ).fetchone()
+    return _servo_state_from_row(row)
+
+
+def list_servo_states(db_path: Any, device_id: str = DEVICE_ID_DEFAULT) -> dict[int, dict]:
+    """该设备已上报的舵机状态，按 slot 索引（可能不足 3 条）。"""
+    with connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM servo_states WHERE device_id = ? ORDER BY slot ASC",
+            (device_id,),
+        ).fetchall()
+    return {int(row["slot"]): _servo_state_from_row(row) for row in rows}
+
+
+# ---------------------------------------------------------------------------
+# 环境（DHT11 温湿度）：读数 + 阈值告警状态迁移
+# ---------------------------------------------------------------------------
+def add_environment_reading(
+    db_path: Any,
+    *,
+    device_id: str,
+    temp_c: float,
+    humidity_pct: float,
+    created_at: Optional[str] = None,
+    keep: int = ENVIRONMENT_KEEP_READINGS,
+) -> dict:
+    """写一条读数，并只保留该设备最近 keep 条（避免 2 秒一条把库撑大）。"""
+    created = created_at or now_iso()
+    try:
+        bounded = max(1, int(keep))
+    except (TypeError, ValueError):
+        bounded = ENVIRONMENT_KEEP_READINGS
+    with connection(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO environment_readings (device_id, temp_c, humidity_pct, created_at) VALUES (?, ?, ?, ?)",
+            (device_id, float(temp_c), float(humidity_pct), created),
+        )
+        row = conn.execute("SELECT * FROM environment_readings WHERE id = ?", (cur.lastrowid,)).fetchone()
+        conn.execute(
+            "DELETE FROM environment_readings WHERE device_id = ? AND id NOT IN "
+            "(SELECT id FROM environment_readings WHERE device_id = ? ORDER BY id DESC LIMIT ?)",
+            (device_id, device_id, bounded),
+        )
+    return _environment_reading_from_row(row)
+
+
+def get_latest_environment_reading(db_path: Any, device_id: str = DEVICE_ID_DEFAULT) -> Optional[dict]:
+    with connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM environment_readings WHERE device_id = ? ORDER BY id DESC LIMIT 1",
+            (device_id,),
+        ).fetchone()
+    return _environment_reading_from_row(row) if row else None
+
+
+def add_environment_alert(
+    db_path: Any,
+    *,
+    device_id: str,
+    kind: str,
+    temp_c: Optional[float] = None,
+    humidity_pct: Optional[float] = None,
+    reasons: Optional[Sequence[str]] = None,
+    created_at: Optional[str] = None,
+) -> dict:
+    """写一条状态迁移记录：kind="alert" 进入告警，kind="recovered" 恢复正常。"""
+    if kind not in ENVIRONMENT_ALERT_KINDS:
+        raise ValueError("kind 只能是 alert 或 recovered")
+    created = created_at or now_iso()
+    reasons_json = json.dumps([str(item) for item in (reasons or [])], ensure_ascii=False)
+    with connection(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO environment_alerts (device_id, kind, temp_c, humidity_pct, reasons, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                device_id,
+                kind,
+                None if temp_c is None else float(temp_c),
+                None if humidity_pct is None else float(humidity_pct),
+                reasons_json,
+                created,
+            ),
+        )
+        row = conn.execute("SELECT * FROM environment_alerts WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _environment_alert_from_row(row)
+
+
+def get_last_environment_alert(db_path: Any, device_id: str = DEVICE_ID_DEFAULT) -> Optional[dict]:
+    """最近一条状态迁移；kind="alert" 表示当前处于告警中。"""
+    with connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM environment_alerts WHERE device_id = ? ORDER BY id DESC LIMIT 1",
+            (device_id,),
+        ).fetchone()
+    return _environment_alert_from_row(row) if row else None
+
+
+def list_environment_alerts(
+    db_path: Any,
+    *,
+    device_id: str = DEVICE_ID_DEFAULT,
+    limit: int = 20,
+) -> list[dict]:
+    bounded = max(1, min(int(limit), 500))
+    with connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM environment_alerts WHERE device_id = ? ORDER BY id DESC LIMIT ?",
+            (device_id, bounded),
+        ).fetchall()
+    return [_environment_alert_from_row(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# 设备请求幂等（按键确认已服用：device_id + request_id 唯一）
+# ---------------------------------------------------------------------------
+def get_device_request(db_path: Any, device_id: str, request_id: str) -> Optional[dict]:
+    """查询已处理过的请求；命中返回当时保存的响应（用于重复请求直接回放）。"""
+    with connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT response FROM device_requests WHERE device_id = ? AND request_id = ?",
+            (device_id, request_id),
+        ).fetchone()
+    if row is None:
+        return None
+    return _parse_payload(row["response"])
+
+
+def confirm_taken_once(
+    db_path: Any,
+    *,
+    device_id: str,
+    user_id: int = DEFAULT_USER_ID,
+    medicine_id: Optional[int] = None,
+    medicine_name: str = "",
+    scheduled_at: Optional[str] = None,
+    reminder_id: Optional[int] = None,
+    request_id: Optional[str] = None,
+    created_at: Optional[str] = None,
+) -> tuple[dict, bool]:
+    """在一个事务里完成「写 taken 事件 + 可选 ack 提醒 + request_id 去重登记」。
+
+    返回 (response, duplicate)：duplicate=True 表示这次是重复请求，没有写事件，
+    直接回放首次的响应。request_id 为空时不做去重（每次都写事件）。
+    """
+    created = created_at or now_iso()
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if request_id:
+            existing = conn.execute(
+                "SELECT response FROM device_requests WHERE device_id = ? AND request_id = ?",
+                (device_id, request_id),
+            ).fetchone()
+            if existing is not None:
+                conn.execute("COMMIT")
+                payload = _parse_payload(existing["response"])
+                if payload is not None:
+                    return payload, True
+                # 响应损坏（不应发生）：继续按新请求处理，避免把坏数据回放给板子
+        name = medicine_name or ""
+        if medicine_id is not None and not name:
+            row = conn.execute("SELECT name FROM medicines WHERE id = ?", (int(medicine_id),)).fetchone()
+            name = row["name"] if row else ""
+        cur = conn.execute(
+            "INSERT INTO events (user_id, medicine_id, medicine_name, type, scheduled_at, created_at) "
+            "VALUES (?, ?, ?, 'taken', ?, ?)",
+            (int(user_id), medicine_id, name, scheduled_at, created),
+        )
+        event_row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        if reminder_id is not None:
+            conn.execute(
+                "UPDATE scheduled_reminders SET status = 'acked', acked_at = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (created, int(reminder_id)),
+            )
+        label = name or (f"药品 #{int(medicine_id)}" if medicine_id is not None else "未指定药品")
+        message = f"已记录服药：{label}"
+        if reminder_id is not None:
+            message += "（到点提醒已确认）"
+        response = {
+            "ok": True,
+            "item": _event_from_row(event_row),
+            "medicine_id": int(medicine_id) if medicine_id is not None else None,
+            "medicine_name": name,
+            "message": message,
+        }
+        if request_id:
+            conn.execute(
+                "INSERT OR IGNORE INTO device_requests (device_id, request_id, kind, response, created_at) "
+                "VALUES (?, ?, 'confirm_taken', ?, ?)",
+                (device_id, request_id, json.dumps(response, ensure_ascii=False), created),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+    return response, False
 
 
 # ---------------------------------------------------------------------------

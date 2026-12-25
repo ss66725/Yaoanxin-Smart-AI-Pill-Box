@@ -1,7 +1,6 @@
 #pragma once
 
 #include "who_recognition_app_base.hpp"
-#include "who_frame_lcd_disp.hpp"
 #include <atomic>
 #include <string>
 
@@ -29,8 +28,6 @@ private:
     static void auto_task(void *arg);
     static void serial_task(void *arg);
 
-    lcd_disp::WhoFrameLCDDisp *m_lcd_disp;
-    lv_obj_t *m_label;
     std::atomic<bool> m_auto_mode{true};
 };
 

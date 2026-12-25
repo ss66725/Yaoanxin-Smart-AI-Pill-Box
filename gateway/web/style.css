@@ -630,6 +630,64 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 .summary-day-counts strong { color: var(--ink); }
 .summary-disclaimer { margin: 2px 2px 0; padding: 10px 12px; border-radius: 12px; background: #fff5df; color: #6d4b13; font-size: 12px; line-height: 1.6; }
 
+/* --------------------------------------------------------------------------
+   三仓药盒（左/中/右独立舵机）与温湿度环境
+   数据来自 dashboard.servo_states / environment / environment_alerts
+   320px 宽下也不横向溢出：单列仓位、按钮两列 minmax(0,1fr)
+   -------------------------------------------------------------------------- */
+.servo-card, .env-card { margin-top: 12px; min-width: 0; }
+.servo-list { margin-top: 10px; min-width: 0; }
+.servo-slot { padding: 10px 0; border-top: 1px solid var(--line); min-width: 0; }
+.servo-slot:first-child { padding-top: 2px; border-top: 0; }
+.servo-slot:last-child { padding-bottom: 0; }
+.servo-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.servo-name { font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
+.servo-state {
+  flex: 0 0 auto; padding: 2px 9px; border-radius: 999px;
+  background: #eef1f6; color: #46546a;
+  font-size: 11px; font-weight: 700; white-space: nowrap;
+}
+.servo-state.open { background: #dcf5ec; color: #08664f; }
+.servo-state.closed { background: #eef1f6; color: #46546a; }
+.servo-state.unknown { background: #fff3dd; color: #9a5b08; }
+.servo-meta { margin: 3px 0 8px; color: var(--muted); font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.servo-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.servo-actions .btn { min-height: 38px; padding: 7px 8px; font-size: 12.5px; }
+
+.env-body { margin-top: 10px; min-width: 0; }
+.env-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.env-metric { min-width: 0; padding: 10px 12px; border-radius: 14px; background: #f5f2ea; }
+.env-metric .env-label { display: block; color: var(--muted); font-size: 11.5px; font-weight: 700; }
+.env-metric strong { display: block; font-size: 22px; line-height: 1.25; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.env-metric.ok strong { color: #08664f; }
+.env-metric.alert { background: var(--red-soft); }
+.env-metric.alert strong { color: var(--red); }
+.env-status {
+  display: flex; align-items: center; gap: 6px;
+  margin: 10px 0 0; padding: 7px 11px; border-radius: 12px;
+  font-size: 12.5px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere;
+}
+.env-status.ok { background: var(--teal-soft); color: #0b5f58; }
+.env-status.alert { background: var(--red-soft); color: var(--red); }
+.env-reasons { margin: 8px 0 0; padding-left: 18px; color: #7a2318; font-size: 12.5px; line-height: 1.55; }
+.env-reasons li { margin: 2px 0; overflow-wrap: anywhere; }
+.env-note { margin: 6px 0 0; color: #6d4b13; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.env-thresholds { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.env-updated { margin: 6px 0 0; color: var(--muted); font-size: 11.5px; }
+.env-alerts { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); }
+.env-alerts-title { margin: 0 0 6px; color: var(--muted); font-size: 11.5px; font-weight: 700; }
+.env-alerts-empty { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+.env-alert-list { display: flex; flex-direction: column; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.env-alert-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; font-size: 12px; line-height: 1.45; }
+.env-alert-kind {
+  flex: 0 0 auto; padding: 1px 7px; border-radius: 999px;
+  background: var(--red-soft); color: var(--red);
+  font-size: 10.5px; font-weight: 700; white-space: nowrap;
+}
+.env-alert-row.recovered .env-alert-kind { background: #dcf5ec; color: #08664f; }
+.env-alert-msg { flex: 1 1 120px; min-width: 0; color: #3d4a5e; overflow-wrap: anywhere; }
+.env-alert-time { flex: 0 0 auto; color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+
 @media (max-width: 390px) {
   .topbar { padding: 13px 14px; }
   .brand h1 { font-size: 18px; }
@@ -653,6 +711,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
   .summary-day { padding: 8px 10px; }
   .summary-day-counts { font-size: 11.5px; }
   .undo-bar { width: calc(100vw - 24px); }
+  /* 320px 窄屏：仓位按钮与温湿度数字再收一点，保证不横向溢出 */
+  .servo-actions .btn { padding: 7px 6px; font-size: 12px; }
+  .env-metric { padding: 9px 10px; }
+  .env-metric strong { font-size: 20px; }
 }
 
 @media (min-width: 700px) {
