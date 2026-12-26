@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS medicines (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    INTEGER NOT NULL DEFAULT 1,
+    slot       INTEGER NOT NULL DEFAULT 1,
     name       TEXT    NOT NULL,
     spec       TEXT    NOT NULL DEFAULT '',
     usage      TEXT    NOT NULL DEFAULT '',
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     user_id    INTEGER NOT NULL DEFAULT 1,
     role       TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
     content    TEXT    NOT NULL,
-    created_at TEXT    NOT NULL
+    created_at TEXT    NOT NULL,
+    source     TEXT    NOT NULL DEFAULT 'text'
 );
 CREATE TABLE IF NOT EXISTS servo_states (
     device_id  TEXT    NOT NULL,
@@ -128,6 +130,11 @@ CREATE TABLE IF NOT EXISTS device_requests (
     created_at TEXT    NOT NULL,
     UNIQUE (device_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS slot_names (
+    slot       INTEGER PRIMARY KEY,
+    name       TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events (created_at);
 CREATE INDEX IF NOT EXISTS idx_commands_pending ON commands (device_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_due ON scheduled_reminders (status, scheduled_for);
@@ -140,6 +147,8 @@ CREATE INDEX IF NOT EXISTS idx_environment_alerts_device ON environment_alerts (
 DEFAULT_USER_ID = 1
 DEFAULT_USER_NAME = "默认用户"
 SERVO_SLOTS = (1, 2, 3)
+DEFAULT_SLOT_NAMES = {1: "左仓", 2: "中仓", 3: "右仓"}
+SLOT_NAME_MAX_CHARS = 20
 ENVIRONMENT_ALERT_KINDS = ("alert", "recovered")
 # 环境读数可能每 2 秒一条：只保留每台设备最近 N 条（latest 与告警记录不受影响）。
 ENVIRONMENT_KEEP_READINGS = 5000
@@ -183,13 +192,24 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     """
     _ensure_column(conn, "medicines", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
     _ensure_column(conn, "medicines", "deleted_at", "deleted_at TEXT")
+    # 药品仓位：1=左仓 / 2=中仓 / 3=右仓。旧数据都迁到 1 号仓（左仓）。
+    _ensure_column(conn, "medicines", "slot", "slot INTEGER NOT NULL DEFAULT 1")
+    conn.execute("UPDATE medicines SET slot = 1 WHERE slot IS NULL OR slot NOT IN (1, 2, 3)")
     _ensure_column(conn, "events", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
     _ensure_column(conn, "events", "medicine_name", "medicine_name TEXT NOT NULL DEFAULT ''")
     _ensure_column(conn, "commands", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
     # v0.3：三仓舵机/语音等命令的附加参数（JSON 文本）；旧库没有这一列，自动补。
     _ensure_column(conn, "commands", "payload", "payload TEXT")
     _ensure_column(conn, "scheduled_reminders", "user_id", "user_id INTEGER NOT NULL DEFAULT 1")
+    # v0.3：聊天来源（text=手机文字 / voice=板载语音）。旧记录统一视为 text。
+    _ensure_column(conn, "chat_messages", "source", "source TEXT NOT NULL DEFAULT 'text'")
+    conn.execute("UPDATE chat_messages SET source = 'text' WHERE source IS NULL OR source = ''")
     now = now_iso()
+    for slot, default_name in DEFAULT_SLOT_NAMES.items():
+        conn.execute(
+            "INSERT OR IGNORE INTO slot_names (slot, name, updated_at) VALUES (?, ?, ?)",
+            (int(slot), default_name, now),
+        )
     conn.execute(
         "INSERT OR IGNORE INTO users (id, name, relation, created_at) VALUES (?, ?, ?, ?)",
         (DEFAULT_USER_ID, DEFAULT_USER_NAME, "本人", now),
@@ -276,12 +296,15 @@ def _user_from_row(row: sqlite3.Row) -> dict:
 
 
 def _chat_from_row(row: sqlite3.Row) -> dict:
+    keys = row.keys()
+    source = row["source"] if "source" in keys and row["source"] else "text"
     return {
         "id": row["id"],
         "user_id": row["user_id"],
         "role": row["role"],
         "content": row["content"],
         "created_at": row["created_at"],
+        "source": source,
     }
 
 
@@ -295,6 +318,7 @@ def _medicine_from_row(row: sqlite3.Row) -> dict:
     return {
         "id": row["id"],
         "user_id": row["user_id"] if "user_id" in row.keys() else DEFAULT_USER_ID,
+        "slot": _slot_or_default(row["slot"] if "slot" in row.keys() else 1),
         "name": row["name"],
         "spec": row["spec"] or "",
         "usage": row["usage"] or "",
@@ -528,7 +552,7 @@ def get_medicine(
 
 def update_medicine(db_path: Any, medicine_id: int, **fields: Any) -> Optional[dict]:
     """更新药品的部分字段（用于启用/停用和后续编辑）。返回更新后的药品，找不到返回 None。"""
-    allowed = {"name", "spec", "usage", "times", "active"}
+    allowed = {"name", "spec", "usage", "times", "active", "slot"}
     unknown = set(fields) - allowed
     if unknown:
         raise ValueError("不支持的药品字段：" + ", ".join(sorted(unknown)))
@@ -543,6 +567,8 @@ def update_medicine(db_path: Any, medicine_id: int, **fields: Any) -> Optional[d
             value = json.dumps(list(value or []), ensure_ascii=False)
         elif key == "active":
             value = 1 if value else 0
+        elif key == "slot":
+            value = int(value)
         sets.append(f"{key} = ?")
         values.append(value)
     values.append(int(medicine_id))
@@ -568,15 +594,17 @@ def add_medicine(
     usage: str = "",
     times: Optional[list[str]] = None,
     active: bool = True,
+    slot: int = 1,
     created_at: Optional[str] = None,
 ) -> dict:
     created = created_at or now_iso()
     times_json = json.dumps(list(times or []), ensure_ascii=False)
+    slot_no = _slot_or_default(slot)
     with connection(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO medicines (user_id, name, spec, usage, times, active, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (int(user_id), name, spec or "", usage or "", times_json, 1 if active else 0, created),
+            "INSERT INTO medicines (user_id, slot, name, spec, usage, times, active, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (int(user_id), slot_no, name, spec or "", usage or "", times_json, 1 if active else 0, created),
         )
         med_id = cur.lastrowid
         row = conn.execute("SELECT * FROM medicines WHERE id = ?", (med_id,)).fetchone()
@@ -615,6 +643,54 @@ def restore_medicine(db_path: Any, medicine_id: int, *, user_id: int = DEFAULT_U
             (int(medicine_id), int(user_id)),
         ).fetchone()
     return _medicine_from_row(row) if row else None
+
+
+def _slot_or_default(raw: Any) -> int:
+    """归一化仓位编号：只接受 1/2/3，其余回落到 1 号仓。"""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    if isinstance(raw, bool) or value not in SERVO_SLOTS:
+        return 1
+    return value
+
+
+def get_slot_names(db_path: Any) -> dict[int, str]:
+    """读取全局仓位名称；缺失/空值用默认（左仓/中仓/右仓）兜底。"""
+    names = dict(DEFAULT_SLOT_NAMES)
+    with connection(db_path) as conn:
+        rows = conn.execute("SELECT slot, name FROM slot_names").fetchall()
+    for row in rows:
+        try:
+            slot = int(row["slot"])
+        except (TypeError, ValueError):
+            continue
+        if slot not in names:
+            continue
+        name = str(row["name"] or "").strip()
+        if name:
+            names[slot] = name[:SLOT_NAME_MAX_CHARS]
+    return names
+
+
+def set_slot_names(db_path: Any, names: dict[int, str]) -> dict[int, str]:
+    """整体保存 1/2/3 三个仓位的名称（调用方已完成校验）。"""
+    cleaned: dict[int, str] = {}
+    for slot in SERVO_SLOTS:
+        name = str((names or {}).get(slot) or "").strip()
+        if not name:
+            name = DEFAULT_SLOT_NAMES[slot]
+        cleaned[int(slot)] = name[:SLOT_NAME_MAX_CHARS]
+    stamp = now_iso()
+    with connection(db_path) as conn:
+        for slot, name in cleaned.items():
+            conn.execute(
+                "INSERT INTO slot_names (slot, name, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(slot) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
+                (slot, name, stamp),
+            )
+    return get_slot_names(db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -984,6 +1060,80 @@ def list_due_reminders(db_path: Any, day: Optional[str] = None, *, user_id: int 
     return items
 
 
+def list_pending_scheduled_reminders(db_path: Any, *, user_id: Optional[int] = None) -> list[dict]:
+    """全部 pending 的自动提醒（不限于当天），按计划时间升序；供超时漏服检查用。"""
+    with connection(db_path) as conn:
+        if user_id is None:
+            rows = conn.execute(
+                """
+                SELECT r.*, COALESCE(m.name, '') AS name
+                FROM scheduled_reminders AS r
+                LEFT JOIN medicines AS m ON m.id = r.medicine_id
+                WHERE r.status = 'pending'
+                ORDER BY r.scheduled_for ASC, r.id ASC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT r.*, COALESCE(m.name, '') AS name
+                FROM scheduled_reminders AS r
+                LEFT JOIN medicines AS m ON m.id = r.medicine_id
+                WHERE r.status = 'pending' AND r.user_id = ?
+                ORDER BY r.scheduled_for ASC, r.id ASC
+                """,
+                (int(user_id),),
+            ).fetchall()
+    items: list[dict] = []
+    for row in rows:
+        item = _scheduled_reminder_from_row(row)
+        item["name"] = row["name"] or ""
+        items.append(item)
+    return items
+
+
+def mark_scheduled_reminder_missed(
+    db_path: Any,
+    reminder_id: int,
+    *,
+    missed_at: Optional[str] = None,
+) -> Optional[dict]:
+    """把超过宽限时间仍未确认的 pending 提醒记为漏服。
+
+    同一事务内：写一条 events.type=missed（scheduled_at=原计划时间）+ 把提醒置为 acked
+    （status 只有 pending/acked 两种，acked_at 记为漏服判定时间）。已 acked 或不存在的
+    提醒返回 None（不会重复写 missed 事件）。
+    """
+    stamp = missed_at or now_iso()
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM scheduled_reminders WHERE id = ?", (int(reminder_id),)).fetchone()
+        if row is None or row["status"] != "pending":
+            conn.execute("COMMIT")
+            return None
+        cur = conn.execute(
+            "INSERT INTO events (user_id, medicine_id, medicine_name, type, scheduled_at, created_at) "
+            "VALUES (?, ?, COALESCE((SELECT name FROM medicines WHERE id = ?), ''), 'missed', ?, ?)",
+            (int(row["user_id"]), row["medicine_id"], int(row["medicine_id"]), row["scheduled_for"], stamp),
+        )
+        event_row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        conn.execute(
+            "UPDATE scheduled_reminders SET status = 'acked', acked_at = ? WHERE id = ? AND status = 'pending'",
+            (stamp, int(reminder_id)),
+        )
+        conn.execute("COMMIT")
+        return _event_from_row(event_row)
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # 三仓舵机状态（左/中/右独立；设备上报，非命令）
 # ---------------------------------------------------------------------------
@@ -1216,14 +1366,24 @@ def confirm_taken_once(
 # ---------------------------------------------------------------------------
 # 对话历史（只保存文本，不保存原始音频）
 # ---------------------------------------------------------------------------
-def add_chat_message(db_path: Any, *, user_id: int, role: str, content: str, created_at: Optional[str] = None) -> dict:
+def add_chat_message(
+    db_path: Any,
+    *,
+    user_id: int,
+    role: str,
+    content: str,
+    created_at: Optional[str] = None,
+    source: str = "text",
+) -> dict:
     if role not in ("user", "assistant"):
         raise ValueError("role must be user or assistant")
+    if source not in ("text", "voice"):
+        raise ValueError("source must be text or voice")
     created = created_at or now_iso()
     with connection(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO chat_messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (int(user_id), role, content, created),
+            "INSERT INTO chat_messages (user_id, role, content, created_at, source) VALUES (?, ?, ?, ?, ?)",
+            (int(user_id), role, content, created, source),
         )
         row = conn.execute("SELECT * FROM chat_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
     return _chat_from_row(row)

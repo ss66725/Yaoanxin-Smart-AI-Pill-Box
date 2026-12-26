@@ -91,6 +91,15 @@ os.environ.update(
         "TOKENHUB_API_KEY": PLACEHOLDER_KEY,
         # 测试不连真实 ESP32 板子：默认指向不可达的本机回环端口；摄像头相关测试会 monkeypatch httpx.get
         "BOARD_URL": "http://127.0.0.1:9",
+        # 本机 .env 可按硬件安装方向写 BOARD_ROTATE=270；测试断言按代码默认 90° 翻正，这里钉死避免受 .env 影响
+        "BOARD_ROTATE": "90",
+        # 2026-12-26 新增的演示配置也要钉死，避免本机 .env 的 DEVICE_USER_ID=2 /
+        # MISSED_GRACE_SECONDS=60 泄漏进单测（load_dotenv 不覆盖已存在变量）。
+        "DEVICE_USER_ID": "1",
+        "MISSED_GRACE_SECONDS": "600",
+        "CONFIRM_SNAPSHOT": "1",
+        "SERVO_VOICE": "0",   # 旧单测不需要后台舵机播报命令；专测里用 make_config(servo_voice_enabled=True) 打开
+        "SERVO_AUTO": "0",    # 旧单测不自动开/关仓；到点/确认联动测试用 make_config(servo_auto_enabled=True) 打开
         # 置空占住这些变量名，阻止 load_dotenv 把 .env 里的真实分能力 key 读进测试进程
         "TOKENHUB_KEY_LANG": "",
         "TOKENHUB_KEY_VISION": "",
@@ -128,6 +137,7 @@ def make_config(tmp_path: Path):
             save_uploads=False,
             scheduler_enabled=False,
             tokenhub_mock=True,
+            env_voice_alert_enabled=False,   # 环境告警语音默认关闭，避免旧测试里后台线程异步写命令；专测里单独打开
             board_url="http://127.0.0.1:9",   # 测试默认不指向真实板子；需要时用 make_config(board_url=...) 覆盖
         )
         params.update(overrides)

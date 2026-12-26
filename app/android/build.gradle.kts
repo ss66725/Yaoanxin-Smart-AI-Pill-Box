@@ -1,5 +1,9 @@
 allprojects {
     repositories {
+        // 国内 Maven 镜像优先；官方源保留作后备。
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
+        maven { url = uri("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/") }
         google()
         mavenCentral()
     }

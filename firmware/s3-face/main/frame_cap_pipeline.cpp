@@ -87,7 +87,9 @@ WhoFrameCap *get_dvp_frame_cap_pipeline()
     config.pin_href = BSP_CAMERA_HSYNC;
     config.pin_pclk = BSP_CAMERA_PCLK;
     config.xclk_freq_hz = 20000000;
-    config.ledc_timer = LEDC_TIMER_0;
+    // 避开 BSP 背光（LEDC_TIMER_0/CH1）和三路舵机（LEDC_TIMER_2/CH3-5）：
+    // 相机 XCLK 用 TIMER_3，否则屏幕初始化会把 XCLK 从 20MHz 改到 5kHz（实测 EV-VSYNC-OVF）。
+    config.ledc_timer = LEDC_TIMER_1;
     config.ledc_channel = LEDC_CHANNEL_0;
     config.pixel_format = PIXFORMAT_RGB565;
     config.frame_size = FRAMESIZE_240X240;

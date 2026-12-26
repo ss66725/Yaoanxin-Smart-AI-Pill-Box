@@ -11,8 +11,9 @@ import '../widgets/state_views.dart';
 /// AI 对话页固定提示（不是医生）。
 const String kChatDisclaimer = 'AI 只是用药提醒与记录助手，不是医生，不做诊断/剂量建议。';
 
-/// AI 对话页（仅文字）：显示当前用药人、历史消息，发送调用 POST /api/chat。
-/// 本版本不接麦克风/触摸硬件，也不做诊断或剂量建议。
+/// AI 对话页（发送仅文字）：显示当前用药人、历史消息与来源标签，发送调用 POST /api/chat。
+/// 历史消息的 `source=voice`（例如设备语音提问）显示“语音提问/语音回复”标签；
+/// 本版本在手机端不接麦克风/触摸硬件，也不做诊断或剂量建议。
 class ChatPage extends StatefulWidget {
   const ChatPage({super.key, required this.appState});
 
@@ -138,6 +139,7 @@ class _ChatPageState extends State<ChatPage> {
         role: 'user',
         content: text,
         createdAt: now,
+        source: 'text',
       );
       final localAssistant = ChatMessage(
         id: reply.assistantMessageId ?? _tempId--,
@@ -145,6 +147,7 @@ class _ChatPageState extends State<ChatPage> {
         role: 'assistant',
         content: reply.reply.trim().isEmpty ? '（AI 没有返回内容，请稍后重试）' : reply.reply,
         createdAt: now,
+        source: 'text',
       );
       setState(() {
         _sending = false;
@@ -411,6 +414,9 @@ class _ChatPageState extends State<ChatPage> {
     final isUser = message.isUser;
     final bg = isUser ? cs.primaryContainer : cs.surfaceContainerHighest;
     final fg = isUser ? cs.onPrimaryContainer : cs.onSurface;
+    final nameColor = isUser ? cs.onPrimaryContainer : cs.onSurfaceVariant;
+    final voiceBg = isUser ? cs.primary : cs.secondaryContainer;
+    final voiceFg = isUser ? cs.onPrimary : cs.onSecondaryContainer;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 5),
       child: Row(
@@ -450,14 +456,52 @@ class _ChatPageState extends State<ChatPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Text(
-                    isUser ? '我' : 'AI 助手',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: isUser
-                          ? cs.onPrimaryContainer
-                          : cs.onSurfaceVariant,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 6,
+                    runSpacing: 2,
+                    children: <Widget>[
+                      Text(
+                        isUser ? '我' : 'AI 助手',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: nameColor,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (message.isVoice)
+                        Container(
+                          key: Key('chat_voice_label_${message.id}'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: voiceBg,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                isUser
+                                    ? Icons.mic_rounded
+                                    : Icons.record_voice_over_rounded,
+                                size: 12,
+                                color: voiceFg,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                message.voiceLabel,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: voiceFg,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.1,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 4),
                   Text(

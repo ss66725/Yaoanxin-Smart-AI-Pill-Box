@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:medbox_app/api/api_client.dart';
 import 'package:medbox_app/app_state.dart';
 import 'package:medbox_app/main.dart';
+import 'package:medbox_app/models.dart';
+import 'package:medbox_app/services/reminder_notification_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 内存版假网关：按 API_CONTRACT.md v0.2 返回固定/可变数据，记录收到的请求。
@@ -17,6 +19,7 @@ class _FakeGateway {
       <String, dynamic>{
         'id': 1,
         'user_id': 1,
+        'slot': 1,
         'name': '示例药',
         'spec': '100mg',
         'usage': '请按医嘱',
@@ -30,6 +33,7 @@ class _FakeGateway {
       <String, dynamic>{
         'id': 201,
         'user_id': 2,
+        'slot': 2,
         'name': '维生素C',
         'spec': '100mg',
         'usage': '每日一次',
@@ -71,6 +75,7 @@ class _FakeGateway {
       <int, List<Map<String, dynamic>>>{};
   final Map<int, List<Map<String, dynamic>>> _chatByUser =
       <int, List<Map<String, dynamic>>>{};
+  final List<Map<String, dynamic>> dueReminders = <Map<String, dynamic>>[];
 
   final List<Map<String, dynamic>> users = <Map<String, dynamic>>[
     <String, dynamic>{
@@ -93,7 +98,9 @@ class _FakeGateway {
   bool usersUnsupported = false;
   int chatLoadFailuresRemaining = 0;
   int chatSendFailuresRemaining = 0;
+  int ackFailuresRemaining = 0;
   bool summaryNullRate = false;
+  Map<int, String> slotNames = <int, String>{1: '左仓', 2: '中仓', 3: '右仓'};
 
   int nextId = 100;
   int nextUserId = 10;
@@ -263,6 +270,16 @@ class _FakeGateway {
                 'in_minutes': 120,
               },
         'today_events': evts,
+        'slot_names': <Map<String, dynamic>>[
+          for (final int slot in <int>[1, 2, 3])
+            <String, dynamic>{'slot': slot, 'name': slotNames[slot] ?? ''},
+        ],
+        'due_reminders': dueReminders
+            .where(
+              (Map<String, dynamic> r) =>
+                  (r['user_id'] ?? 1) == uid && r['status'] == 'pending',
+            )
+            .toList(),
       });
     }
 
@@ -289,6 +306,7 @@ class _FakeGateway {
         final Map<String, dynamic> item = <String, dynamic>{
           'id': nextId++,
           'user_id': uid,
+          'slot': body?['slot'] ?? 1,
           'name': body?['name'],
           'spec': body?['spec'] ?? '',
           'usage': body?['usage'] ?? '',
@@ -339,7 +357,18 @@ class _FakeGateway {
         if (idx < 0) {
           return _json(<String, dynamic>{'ok': false, 'error': '药品不存在'}, 404);
         }
-        if (body?['active'] != null) meds[idx]['active'] = body!['active'];
+        for (final String key in <String>[
+          'name',
+          'spec',
+          'usage',
+          'times',
+          'active',
+          'slot',
+        ]) {
+          if (body != null && body.containsKey(key)) {
+            meds[idx][key] = body[key];
+          }
+        }
         return _json(<String, dynamic>{'ok': true, 'item': meds[idx]});
       }
       if (method == 'DELETE') {
@@ -398,6 +427,28 @@ class _FakeGateway {
       });
     }
 
+    if (path == '/api/reminders/ack' && method == 'POST') {
+      if (ackFailuresRemaining > 0) {
+        ackFailuresRemaining--;
+        return _json(<String, dynamic>{
+          'ok': false,
+          'error': '模拟：确认提醒暂时失败',
+        }, 500);
+      }
+      final int? id = int.tryParse('${body?['id'] ?? ''}');
+      if (id == null) {
+        return _json(<String, dynamic>{'ok': false, 'error': '缺少必填字段 id'}, 422);
+      }
+      final int idx = dueReminders.indexWhere(
+        (Map<String, dynamic> r) => r['id'] == id,
+      );
+      if (idx < 0) {
+        return _json(<String, dynamic>{'ok': false, 'error': '提醒不存在'}, 404);
+      }
+      dueReminders[idx]['status'] = 'acked';
+      return _json(<String, dynamic>{'ok': true, 'id': id, 'status': 'acked'});
+    }
+
     if (path == '/api/chat/messages') {
       if (method == 'GET') {
         if (chatLoadFailuresRemaining > 0) {
@@ -437,6 +488,7 @@ class _FakeGateway {
         'role': 'user',
         'content': message,
         'created_at': now,
+        'source': 'text',
       };
       final String reply = '收到：$message。AI 只做用药提醒与记录。';
       final Map<String, dynamic> assistantMessage = <String, dynamic>{
@@ -445,6 +497,7 @@ class _FakeGateway {
         'role': 'assistant',
         'content': reply,
         'created_at': now,
+        'source': 'text',
       };
       chats.addAll(<Map<String, dynamic>>[userMessage, assistantMessage]);
       return _json(<String, dynamic>{
@@ -536,17 +589,135 @@ class _FakeGateway {
   }
 }
 
+/// 假通知后端：只记录调用，不触碰系统通知/插件。
+class _FakeReminderNotifications
+    implements ReminderNotificationBackend, ScheduledDoseNotificationBackend {
+  final List<DueReminder> shown = <DueReminder>[];
+  final List<int> canceled = <int>[];
+  int initializeCalls = 0;
+  bool failInitialize = false;
+  bool failShow = false;
+  int scheduleCalls = 0;
+  List<ScheduledDoseReminder> scheduledDoseReminders =
+      <ScheduledDoseReminder>[];
+  ScheduledReminderSyncResult scheduledResult =
+      const ScheduledReminderSyncResult();
+  bool reminderPermissionsRequested = false;
+
+  @override
+  Future<void> initialize() async {
+    initializeCalls++;
+    if (failInitialize) {
+      throw StateError('模拟：通知初始化/权限请求失败');
+    }
+  }
+
+  @override
+  Future<bool> showDueReminder(DueReminder reminder) async {
+    if (failShow) {
+      throw StateError('模拟：本地通知发送失败');
+    }
+    shown.add(reminder);
+    return true;
+  }
+
+  @override
+  Future<void> cancelReminder(int reminderId) async {
+    canceled.add(reminderId);
+  }
+
+  @override
+  Future<ScheduledReminderSyncResult> syncScheduledDoseReminders(
+    List<ScheduledDoseReminder> reminders,
+  ) async {
+    scheduleCalls++;
+    scheduledDoseReminders = List<ScheduledDoseReminder>.of(reminders);
+    return scheduledResult;
+  }
+
+  @override
+  Future<bool> requestBackgroundReminderPermissions() async {
+    reminderPermissionsRequested = true;
+    return true;
+  }
+
+  final List<EventRecord> takenShown = <EventRecord>[];
+  final List<EventRecord> missedShown = <EventRecord>[];
+  final List<int> envAlertShown = <int>[];
+
+  @override
+  Future<bool> showTakenEvent(EventRecord event) async {
+    if (failShow) {
+      throw StateError('模拟：本地通知发送失败');
+    }
+    takenShown.add(event);
+    return true;
+  }
+
+  @override
+  Future<bool> showMissedEvent(EventRecord event) async {
+    if (failShow) {
+      throw StateError('模拟：本地通知发送失败');
+    }
+    missedShown.add(event);
+    return true;
+  }
+
+  @override
+  Future<bool> showEnvironmentAlert(
+    EnvironmentStatus environment,
+    int alertId,
+  ) async {
+    if (failShow) {
+      throw StateError('模拟：本地通知发送失败');
+    }
+    envAlertShown.add(alertId);
+    return true;
+  }
+}
+
+Map<String, dynamic> _dueReminderJson({
+  int id = 501,
+  int userId = 1,
+  int medicineId = 1,
+  String name = '示例药',
+  String scheduledTime = '08:00',
+  String text = '该吃药了，示例药，请按医嘱。',
+  String status = 'pending',
+}) {
+  return <String, dynamic>{
+    'id': id,
+    'user_id': userId,
+    'medicine_id': medicineId,
+    'name': name,
+    'scheduled_for': '2026-12-26T$scheduledTime:00+08:00',
+    'scheduled_time': scheduledTime,
+    'text': text,
+    'audio_url': '/api/audio/tts_$id.mp3',
+    'status': status,
+    'created_at': '2026-12-26T08:00:05+08:00',
+    'acked_at': null,
+  };
+}
+
 Future<({_FakeGateway gateway, AppState appState})> _pumpApp(
-  WidgetTester tester,
-) async {
-  SharedPreferences.setMockInitialValues(<String, Object>{});
+  WidgetTester tester, {
+  void Function(_FakeGateway gateway)? configure,
+  ReminderNotificationBackend? notifications,
+  Map<String, Object> initialPrefs = const <String, Object>{},
+  bool autoRefresh = false,
+}) async {
+  SharedPreferences.setMockInitialValues(initialPrefs);
   final _FakeGateway gateway = _FakeGateway();
+  configure?.call(gateway);
   final AppState appState = AppState(
     api: ApiClient(
       baseUrl: 'http://192.168.43.1:8000',
       client: MockClient(gateway.handle),
     ),
+    notifications: notifications,
   );
+  appState.autoRefreshEnabled = autoRefresh;
   await appState.load();
   await tester.pumpWidget(MedboxApp(appState: appState));
   await tester.pumpAndSettle();
@@ -560,8 +731,8 @@ void main() {
     expect(find.text('下次服药'), findsOneWidget);
     expect(find.text('示例药'), findsWidgets);
     expect(find.text('规格：100mg'), findsOneWidget);
-    expect(find.text('模拟设备（MOCK）'), findsOneWidget);
-    expect(find.text('在线'), findsOneWidget);
+    // 药盒设备信息已从首页移走，只在设置页展示。
+    expect(find.text('药盒设备'), findsNothing);
     expect(env.gateway.calls, contains('GET /api/dashboard'));
     expect(env.gateway.calls, contains('GET /api/users'));
     // AppBar 显示当前用药人（来自 /api/users）。
@@ -601,7 +772,81 @@ void main() {
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.text('网关连接'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('settings_device_card')),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.byKey(const Key('settings_device_card')), findsOneWidget);
+    expect(find.text('药盒设备'), findsOneWidget);
+    expect(find.text('模拟设备（MOCK）'), findsOneWidget);
+    expect(find.text('在线'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('连接提示'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('连接提示'), findsOneWidget);
+  });
+
+  testWidgets('后台系统提醒：首页加载药品后交给系统；设置页可看数量、重排、申请权限', (
+    WidgetTester tester,
+  ) async {
+    final _FakeReminderNotifications notifications =
+        _FakeReminderNotifications()
+          ..scheduledResult = const ScheduledReminderSyncResult(
+            dueKeys: <String>{'1|08:00'},
+            followUpKeys: <String>{'1|08:00'},
+            exactAlarmAllowed: true,
+          );
+    await _pumpApp(tester, notifications: notifications);
+    expect(notifications.scheduleCalls, 1);
+    expect(notifications.scheduledDoseReminders, hasLength(1));
+    final ScheduledDoseReminder plan =
+        notifications.scheduledDoseReminders.single;
+    expect(plan.medicineName, '示例药');
+    expect(plan.time, '08:00');
+    expect(plan.missedGraceSeconds, 600);
+    expect(plan.dailyTitle, '该吃药了 · 药安心');
+    expect(plan.followUpTitle, '漏服提醒 · 药安心');
+
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('settings_background_reminder_card')),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('后台用药提醒'), findsOneWidget);
+    expect(find.text('已交给系统 1 个'), findsNWidgets(2));
+    expect(
+      find.byKey(const Key('settings_reschedule_reminders_button')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const Key('settings_reminder_permissions_button')),
+      findsOneWidget,
+    );
+
+    final Finder reschedule = find.byKey(
+      const Key('settings_reschedule_reminders_button'),
+    );
+    await tester.ensureVisible(reschedule);
+    await tester.pumpAndSettle();
+    await tester.tap(reschedule);
+    await tester.pumpAndSettle();
+    expect(notifications.scheduleCalls, 2);
+    expect(find.textContaining('已重新安排 1 条后台系统提醒'), findsOneWidget);
+
+    final Finder permissions = find.byKey(
+      const Key('settings_reminder_permissions_button'),
+    );
+    await tester.ensureVisible(permissions);
+    await tester.pumpAndSettle();
+    await tester.tap(permissions);
+    await tester.pumpAndSettle();
+    expect(notifications.reminderPermissionsRequested, isTrue);
+    expect(notifications.scheduleCalls, 3);
   });
 
   testWidgets('设置页：测试连接 GET /api/health 并保存网关到 shared_preferences', (
@@ -663,14 +908,31 @@ void main() {
     WidgetTester tester,
   ) async {
     final env = await _pumpApp(tester);
+    // 设备信息/打开药盒盖已移到设置页。
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('settings_device_card')),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('药盒设备'), findsOneWidget);
+    expect(find.text('设备 ID'), findsOneWidget);
+    expect(find.text('最近人脸识别'), findsOneWidget);
 
-    final openButton = find.widgetWithText(FilledButton, '开盖');
+    final openButton = find.byKey(const Key('settings_open_lid_button'));
+    await tester.scrollUntilVisible(
+      openButton,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.ensureVisible(openButton);
+    await tester.pumpAndSettle();
     await tester.tap(openButton);
     await tester.pumpAndSettle();
-    expect(find.text('确认打开药盒？'), findsOneWidget);
+    expect(find.text('确认打开药盒盖？'), findsOneWidget);
 
-    await tester.tap(find.text('确认开盖'));
+    await tester.tap(find.text('确认打开药盒盖'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     await tester.pump(const Duration(milliseconds: 1100));
@@ -684,7 +946,7 @@ void main() {
       greaterThanOrEqualTo(1),
     );
     expect(find.text('盒盖当前：已打开'), findsOneWidget);
-    expect(find.textContaining('药盒已打开'), findsOneWidget);
+    expect(find.textContaining('药盒盖已打开'), findsOneWidget);
     // 开盖事件写入当前用户
     final body = env.gateway.bodies.lastWhere(
       (Map<String, dynamic> b) => b['path'] == '/api/device/open',
@@ -707,7 +969,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('添加药品'), findsOneWidget);
 
-    // 不填名称直接保存 → 表单校验拦截
+    // 不填名称直接保存 → 表单校验拦截（表单变长，先滚到保存按钮）
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('add_save_button')),
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.ensureVisible(find.byKey(const Key('add_save_button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('add_save_button')));
     await tester.pumpAndSettle();
     expect(find.text('请输入药品名称'), findsOneWidget);
@@ -718,12 +987,28 @@ void main() {
       isEmpty,
     );
 
+    await tester.ensureVisible(find.byKey(const Key('add_name_field')));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('add_name_field')), '阿司匹林肠溶片');
     await tester.enterText(find.byKey(const Key('add_spec_field')), '100mg');
     await tester.enterText(
       find.byKey(const Key('add_usage_field')),
       '每日一次，每次 1 片',
     );
+    // 选择仓位：中仓（2 号仓）→ POST body 带 slot=2
+    await tester.ensureVisible(find.byKey(const Key('add_slot_field')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add_slot_field')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('中仓（2 号仓）').last);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('add_save_button')),
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.ensureVisible(find.byKey(const Key('add_save_button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('add_save_button')));
     await tester.pumpAndSettle();
 
@@ -736,9 +1021,89 @@ void main() {
     expect(sent['spec'], '100mg');
     expect(sent['usage'], '每日一次，每次 1 片');
     expect(sent['times'], <String>[]);
+    expect(sent['slot'], 2);
     expect(sent['active'], isTrue);
     expect(sent['user_id'], 1);
     // 未设置时间：只保存、不参与提醒（不默认 08:00）
+    expect(sent['times'], isEmpty);
+  });
+
+  testWidgets('药品页：编辑已有药品可改名称/仓位，保留多时间并 PATCH', (
+    WidgetTester tester,
+  ) async {
+    final env = await _pumpApp(tester);
+    await tester.tap(find.text('药品'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('medicine_edit_1')));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑药品'), findsOneWidget);
+    // 表单预填 + 原提醒时间以闹钟行展示；没有旧自由文本时间输入框。
+    expect(find.text('示例药'), findsWidgets);
+    expect(find.byKey(const ValueKey<String>('reminder_time_row_08:00')), findsOneWidget);
+    expect(find.byKey(const Key('add_time_button')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('add_name_field')), '示例药-改');
+    await tester.ensureVisible(find.byKey(const Key('add_slot_field')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add_slot_field')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('右仓（3 号仓）').last);
+    await tester.pumpAndSettle();
+
+    final Finder save = find.byKey(const Key('add_save_button'));
+    await tester.scrollUntilVisible(
+      save,
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.ensureVisible(save);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+
+    final Map<String, dynamic> sent = env.gateway.bodies.lastWhere(
+      (Map<String, dynamic> b) => b['path'] == '/api/medicines/1',
+    );
+    expect(sent['name'], '示例药-改');
+    expect(sent['slot'], 3);
+    expect(sent['times'], <String>['08:00']);
+    expect(sent['active'], isTrue);
+    expect(sent['user_id'], 1);
+    expect(find.text('示例药-改'), findsWidgets);
+    expect(find.textContaining('仓位：右仓（3 号仓）'), findsOneWidget);
+  });
+
+  testWidgets('提醒时间闹钟式编辑：可删除已有时间，保存空时间不提醒', (
+    WidgetTester tester,
+  ) async {
+    final env = await _pumpApp(tester);
+    await tester.tap(find.text('药品'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('medicine_edit_1')));
+    await tester.pumpAndSettle();
+    final Finder remove = find.byKey(
+      const ValueKey<String>('reminder_time_remove_08:00'),
+    );
+    await tester.ensureVisible(remove);
+    await tester.tap(remove);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('reminder_time_row_08:00')), findsNothing);
+    expect(find.textContaining('还没有提醒时间'), findsOneWidget);
+
+    final Finder save = find.byKey(const Key('add_save_button'));
+    await tester.scrollUntilVisible(
+      save,
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.ensureVisible(save);
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    final Map<String, dynamic> sent = env.gateway.bodies.lastWhere(
+      (Map<String, dynamic> b) => b['path'] == '/api/medicines/1',
+    );
     expect(sent['times'], isEmpty);
   });
 
@@ -1301,10 +1666,16 @@ void main() {
     expect(snapshotCalls(), 2);
 
     // App 切到后台时停止自动取帧；回到前台后立即恢复。
+    // Flutter 3.50 的 AppLifecycleListener 要求按合法状态机逐级过渡：
+    // resumed → inactive → hidden → paused；恢复时反向。
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump();
     await tester.pump(const Duration(seconds: 5));
     expect(snapshotCalls(), 2);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump(const Duration(milliseconds: 100));
     expect(snapshotCalls(), 3);
@@ -1340,5 +1711,400 @@ void main() {
     final afterBack = snapshotCalls();
     await tester.pump(const Duration(seconds: 5));
     expect(snapshotCalls(), afterBack);
+  });
+
+  testWidgets('首页到点提醒：显示药名/时间/文本与“知道了”，POST ack 后刷新消失且不写 taken', (
+    WidgetTester tester,
+  ) async {
+    final fake = _FakeReminderNotifications();
+    final env = await _pumpApp(
+      tester,
+      notifications: fake,
+      configure: (_FakeGateway g) {
+        g.dueReminders.add(
+          _dueReminderJson(
+            id: 501,
+            name: '降压药',
+            scheduledTime: '08:00',
+            text: '该吃药了，降压药，请按医嘱。',
+          ),
+        );
+      },
+    );
+
+    expect(find.byKey(const Key('home_due_reminders_card')), findsOneWidget);
+    expect(find.text('用药提醒（1）'), findsOneWidget);
+    expect(find.text('该吃药了：降压药'), findsOneWidget);
+    expect(find.text('计划时间：08:00'), findsOneWidget);
+    expect(find.text('该吃药了，降压药，请按医嘱。'), findsOneWidget);
+    expect(find.text('知道了'), findsOneWidget);
+    expect(find.textContaining('只关闭提醒，不会记为已服药'), findsOneWidget);
+    // 首页拉取 dashboard 后，对新 pending 提醒发一条本地通知（同 id 只一次）。
+    expect(fake.initializeCalls, 1);
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[501]);
+    expect(fake.shown.single.displayName, '降压药');
+    expect(fake.shown.single.timeLabel, '08:00');
+    expect(
+      env.gateway.calls.where((String c) => c.startsWith('POST /api/events')),
+      isEmpty,
+    );
+
+    // 点“知道了”：只 POST /api/reminders/ack {"id":501}，不写 taken。
+    await tester.tap(find.byKey(const Key('due_reminder_ack_501')));
+    await tester.pumpAndSettle();
+    final ack = env.gateway.bodies.lastWhere(
+      (Map<String, dynamic> b) => b['path'] == '/api/reminders/ack',
+    );
+    expect(ack['id'], 501);
+    expect(ack.containsKey('type'), isFalse);
+    expect(
+      env.gateway.calls.where((String c) => c == 'POST /api/reminders/ack'),
+      hasLength(1),
+    );
+    expect(env.gateway.dueReminders.single['status'], 'acked');
+    expect(env.gateway.events, hasLength(1), reason: '原有 taken 事件数量不变');
+    expect(
+      env.gateway.calls.where((String c) => c.startsWith('POST /api/events')),
+      isEmpty,
+    );
+    expect(find.byKey(const Key('home_due_reminders_card')), findsNothing);
+    expect(find.textContaining('已确认提醒：降压药'), findsOneWidget);
+    expect(fake.canceled, <int>[501]);
+    // 刷新后的 dashboard 不再有该提醒，也不会重复通知。
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[501]);
+  });
+
+  testWidgets('首页到点提醒：只通知新的 pending；同一 reminder id 刷新后不重复', (
+    WidgetTester tester,
+  ) async {
+    final fake = _FakeReminderNotifications();
+    final env = await _pumpApp(
+      tester,
+      notifications: fake,
+      configure: (_FakeGateway g) {
+        g.dueReminders.addAll(<Map<String, dynamic>>[
+          _dueReminderJson(id: 601, name: '药A', scheduledTime: '08:00'),
+          _dueReminderJson(id: 602, name: '药B', scheduledTime: '09:00'),
+          _dueReminderJson(id: 603, name: '药C', status: 'acked'),
+          <String, dynamic>{'id': 604, 'name': '药D', 'status': 'pending'},
+        ]);
+      },
+    );
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[
+      601,
+      602,
+      604,
+    ]);
+    expect(fake.shown.map((DueReminder r) => r.displayName).toList(), <String>[
+      '药A',
+      '药B',
+      '药D',
+    ]);
+    expect(find.text('该吃药了：药C'), findsNothing);
+    expect(find.text('该吃药了：药D'), findsOneWidget);
+
+    // 下拉刷新：重新拉 dashboard，但同 id 不再发通知。
+    final int before = env.gateway.calls
+        .where((String c) => c == 'GET /api/dashboard')
+        .length;
+    await tester.fling(
+      find.byType(Scrollable).first,
+      const Offset(0, 500),
+      1200,
+    );
+    await tester.pumpAndSettle();
+    final int after = env.gateway.calls
+        .where((String c) => c == 'GET /api/dashboard')
+        .length;
+    expect(after, greaterThan(before), reason: '下拉刷新应重新拉取 dashboard');
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[
+      601,
+      602,
+      604,
+    ]);
+  });
+
+  testWidgets('本地通知：已通知过的 reminder id 重启后仍不重复；新 id 正常通知并持久化', (
+    WidgetTester tester,
+  ) async {
+    final fake = _FakeReminderNotifications();
+    await _pumpApp(
+      tester,
+      notifications: fake,
+      initialPrefs: <String, Object>{
+        AppState.notifiedReminderPrefsKey: <String>['601'],
+      },
+      configure: (_FakeGateway g) {
+        g.dueReminders.addAll(<Map<String, dynamic>>[
+          _dueReminderJson(id: 601, name: '上次已通知的药'),
+          _dueReminderJson(id: 602, name: '新提醒的药'),
+        ]);
+      },
+    );
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[602]);
+    expect(find.text('该吃药了：上次已通知的药'), findsOneWidget);
+    final prefs = await SharedPreferences.getInstance();
+    expect(
+      prefs.getStringList(AppState.notifiedReminderPrefsKey),
+      containsAll(<String>['601', '602']),
+    );
+  });
+
+  testWidgets('本地通知：初始化/发送异常不阻断首页显示，提醒卡仍可见', (WidgetTester tester) async {
+    final fake = _FakeReminderNotifications()
+      ..failInitialize = true
+      ..failShow = true;
+    await _pumpApp(
+      tester,
+      notifications: fake,
+      configure: (_FakeGateway g) {
+        g.dueReminders.add(_dueReminderJson(id: 701, name: '降压药'));
+      },
+    );
+    expect(fake.initializeCalls, 1);
+    expect(fake.shown, isEmpty);
+    expect(find.byKey(const Key('home_due_reminders_card')), findsOneWidget);
+    expect(find.text('该吃药了：降压药'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('下次服药'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('下次服药'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('首页到点提醒：ack 失败弹 SnackBar、卡片保留，可重试成功且不重复通知', (
+    WidgetTester tester,
+  ) async {
+    final fake = _FakeReminderNotifications();
+    final env = await _pumpApp(
+      tester,
+      notifications: fake,
+      configure: (_FakeGateway g) {
+        g.ackFailuresRemaining = 1;
+        g.dueReminders.add(_dueReminderJson(id: 801, name: '降压药'));
+      },
+    );
+    await tester.tap(find.byKey(const Key('due_reminder_ack_801')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('确认提醒失败（HTTP 500）'), findsOneWidget);
+    expect(find.byKey(const Key('home_due_reminders_card')), findsOneWidget);
+    expect(env.gateway.dueReminders.single['status'], 'pending');
+    expect(fake.canceled, isEmpty);
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[801]);
+    expect(
+      env.gateway.calls.where((String c) => c.startsWith('POST /api/events')),
+      isEmpty,
+    );
+
+    await tester.tap(find.byKey(const Key('due_reminder_ack_801')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('home_due_reminders_card')), findsNothing);
+    expect(env.gateway.dueReminders.single['status'], 'acked');
+    expect(fake.canceled, <int>[801]);
+    expect(fake.shown.map((DueReminder r) => r.id).toList(), <int>[801]);
+  });
+
+  testWidgets('首页到点提醒：320 宽窄屏长药名/长文本不溢出，确认按钮可用', (WidgetTester tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 780));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final fake = _FakeReminderNotifications();
+    await _pumpApp(
+      tester,
+      notifications: fake,
+      configure: (_FakeGateway g) {
+        g.dueReminders.add(
+          _dueReminderJson(
+            id: 901,
+            name: '苯磺酸氨氯地平片（超长药品名称，用于验证 320 像素窄屏自动换行）',
+            text: '该吃药了，请按医嘱服用。这是一段很长的提醒文本，用来检查窄屏不会出现 RenderFlex 溢出问题。',
+          ),
+        );
+      },
+    );
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('home_due_reminders_card')), findsOneWidget);
+    final ackButton = find.byKey(const Key('due_reminder_ack_901'));
+    await tester.scrollUntilVisible(
+      ackButton,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(ackButton);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(ackButton);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('home_due_reminders_card')), findsNothing);
+    expect(fake.canceled, <int>[901]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('切到药品/设置等其他 tab：外壳仍每 3 秒轮询并弹到点本地通知', (
+    WidgetTester tester,
+  ) async {
+    final _FakeReminderNotifications notifications =
+        _FakeReminderNotifications();
+    final env = await _pumpApp(
+      tester,
+      notifications: notifications,
+      autoRefresh: true,
+    );
+    int dashCalls() => env.gateway.calls
+        .where((String c) => c == 'GET /api/dashboard')
+        .length;
+
+    // 切到药品页：首页被销毁，由 RootShell 的外壳轮询接力。
+    await tester.tap(find.text('药品'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('add_medicine_button')), findsOneWidget);
+
+    env.gateway.dueReminders.add(_dueReminderJson(id: 901));
+    final int beforeMedicineTab = dashCalls();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(dashCalls(), greaterThan(beforeMedicineTab));
+    expect(
+      notifications.shown.map((DueReminder r) => r.id),
+      contains(901),
+    );
+    // 轮询只发本地通知，不把用户从当前 tab 强制带走。
+    expect(find.byKey(const Key('add_medicine_button')), findsOneWidget);
+
+    // 设置页同样继续轮询（不是只有首页才有定时器）。
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    env.gateway.dueReminders.add(_dueReminderJson(id: 902));
+    final int beforeSettingsTab = dashCalls();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(dashCalls(), greaterThan(beforeSettingsTab));
+    expect(
+      notifications.shown.map((DueReminder r) => r.id),
+      contains(902),
+    );
+
+    // 清理 RootShell 的全局轮询定时器。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets('AI 对话：source=voice 显示“语音提问/语音回复”标签；旧数据与文字消息不显示', (
+    WidgetTester tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(400, 1200));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final env = await _pumpApp(
+      tester,
+      configure: (_FakeGateway g) {
+        g.chatMessages.addAll(<Map<String, dynamic>>[
+          <String, dynamic>{
+            'id': 1,
+            'user_id': 1,
+            'role': 'user',
+            'content': '语音问：今天吃药了吗？',
+            'created_at': '2026-12-26T08:00:00+08:00',
+            'source': 'voice',
+          },
+          <String, dynamic>{
+            'id': 2,
+            'user_id': 1,
+            'role': 'assistant',
+            'content': '语音答：今天还没有记录。',
+            'created_at': '2026-12-26T08:00:02+08:00',
+            'source': 'voice',
+          },
+          <String, dynamic>{
+            'id': 3,
+            'user_id': 1,
+            'role': 'user',
+            'content': '旧数据没有 source',
+            'created_at': '2026-12-26T08:01:00+08:00',
+          },
+          <String, dynamic>{
+            'id': 4,
+            'user_id': 1,
+            'role': 'assistant',
+            'content': '文字回复',
+            'created_at': '2026-12-26T08:01:02+08:00',
+            'source': 'text',
+          },
+        ]);
+      },
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('home_chat_button')),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.byKey(const Key('home_chat_button')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 两条语音消息各有清晰标签与图标。
+    expect(find.text('语音提问'), findsOneWidget);
+    expect(find.text('语音回复'), findsOneWidget);
+    expect(find.byIcon(Icons.mic_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.record_voice_over_rounded), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('chat_message_1')),
+        matching: find.text('语音提问'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('chat_message_2')),
+        matching: find.text('语音回复'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('chat_message_1')),
+        matching: find.text('我'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('chat_message_2')),
+        matching: find.text('AI 助手'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('chat_voice_label_1')), findsOneWidget);
+    expect(find.byKey(const Key('chat_voice_label_2')), findsOneWidget);
+
+    // 旧数据（无 source）与 source=text 不显示语音标签。
+    for (final int id in <int>[3, 4]) {
+      final bubble = find.byKey(Key('chat_message_$id'));
+      expect(bubble, findsOneWidget);
+      expect(
+        find.descendant(of: bubble, matching: find.text('语音提问')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: bubble, matching: find.text('语音回复')),
+        findsNothing,
+      );
+      expect(find.byKey(Key('chat_voice_label_$id')), findsNothing);
+    }
+
+    // 通过输入框发送文字：本地追加/刷新后的文字消息仍不带语音标签。
+    await tester.enterText(
+      find.byKey(const Key('chat_input_field')),
+      '新发的文字消息',
+    );
+    await tester.tap(find.byKey(const Key('chat_send_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('新发的文字消息'), findsOneWidget);
+    expect(find.text('语音提问'), findsOneWidget);
+    expect(find.text('语音回复'), findsOneWidget);
+    expect(find.byIcon(Icons.mic_rounded), findsOneWidget);
+    expect(env.gateway.chatMessages, hasLength(6));
+    expect(tester.takeException(), isNull);
   });
 }

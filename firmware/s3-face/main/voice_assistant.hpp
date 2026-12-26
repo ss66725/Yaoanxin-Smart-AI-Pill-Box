@@ -40,11 +40,10 @@ bool voice_assistant_is_busy();
 // ignored while busy. Returns to IDLE when done.
 void voice_assistant_play_alert_beep();
 
-// 诊断用：只录音、不处理。record_start() 开始录并打印统计（峰值/均值/是否全是常数），
-// 录音满 max_ms（最长 15s）自动结束；也可再调 record_stop() 提前停止。
-// 用来回答“麦克风到底有没有拾到声音”。
-void voice_assistant_record_start(int max_ms);
-void voice_assistant_record_stop();
+// 到点提醒播报：从网关给的 audio_url（相对路径自动拼 gateway 基地址）下载
+// 16k/s16le/mono PCM 并用喇叭播放。仅 IDLE 时执行，忙时忽略。
+void voice_assistant_play_reminder(const char *audio_url);
+
 
 // 诊断用：播放一个单音（频率 Hz、时长 ms），用来判断 MAX98357/喇叭是否正常。
 void voice_assistant_play_tone(int freq_hz, int duration_ms);

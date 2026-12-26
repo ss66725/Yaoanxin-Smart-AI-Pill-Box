@@ -15,7 +15,8 @@ import 'chat_page.dart';
 import 'summary_page.dart';
 import 'vision_page.dart';
 
-/// 首页：下次服药、设备状态（开盖/刷新）、模拟提醒（TTS 播放）、拍照识药、标记已服用。
+/// 首页：下次服药 → AI 用药助手 → 药仓打开 → 快捷操作 → 其余卡片。
+/// 药盒设备信息/打开药盒盖已移至设置页（`DeviceInfoCard`）。
 class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
@@ -30,25 +31,26 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // 播放器懒创建：不点“模拟提醒”就不触碰原生音频插件。
   AudioPlayer? _player;
   StreamSubscription<void>? _completeSub;
 
   DashboardData? _data;
+  List<Medicine> _medicines = const <Medicine>[];
+  Map<int, String> _slotNames = Map<int, String>.of(kDefaultSlotNames);
+  final Map<int, TextEditingController> _slotNameCtrls =
+      <int, TextEditingController>{};
+  bool _slotNamesDirty = false;
+  bool _savingSlotNames = false;
+  bool _envExpanded = false;
+  DateTime? _lastLoadedAt;
   bool _loading = true;
   String? _error;
 
-  // 设备刷新/开盖
-  bool _opening = false;
-  bool _deviceBusy = false;
-  String? _deviceError;
-  String? _openStatus;
-  Timer? _pollTimer;
-  bool _pollBusy = false;
-  bool _sawOpen = false;
-  int _pollCount = 0;
-  static const int _maxPollTicks = 15;
+  // 首页静默刷新（每 3 秒，仅正式启动开启）：到点提醒/已服用/漏服通知靠它出现。
+  Timer? _dashboardTimer;
+  bool _dashboardRefreshBusy = false;
 
   // 模拟提醒
   bool _reminding = false;
@@ -60,6 +62,9 @@ class _HomePageState extends State<HomePage> {
 
   // 标记已服用
   bool _markingTaken = false;
+
+  // 到点提醒确认（POST /api/reminders/ack，只关闭提醒，不等于已服用）
+  int? _ackingReminderId;
 
   // 三仓舵机（POST /api/device/servo，只入队）
   int? _servoBusySlot;
@@ -77,7 +82,37 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    for (final int slot in <int>[1, 2, 3]) {
+      _slotNameCtrls[slot] = TextEditingController(
+        text: kDefaultSlotNames[slot] ?? servoSlotLabel(slot),
+      );
+    }
+    WidgetsBinding.instance.addObserver(this);
     _load();
+    if (widget.appState.autoRefreshEnabled) {
+      _dashboardTimer = Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => _pollDashboard(),
+      );
+    }
+  }
+
+  Future<void> _pollDashboard() async {
+    if (_dashboardRefreshBusy || !mounted) return;
+    _dashboardRefreshBusy = true;
+    try {
+      await _load(showSpinner: false);
+    } finally {
+      _dashboardRefreshBusy = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 回到前台时静默刷新 dashboard：顺带检查新到点的 due_reminders（本地通知）。
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(_load(showSpinner: false));
+    }
   }
 
   AudioPlayer _ensurePlayer() {
@@ -96,9 +131,13 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
-    _pollTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _dashboardTimer?.cancel();
     _completeSub?.cancel();
     _player?.dispose();
+    for (final TextEditingController ctrl in _slotNameCtrls.values) {
+      ctrl.dispose();
+    }
     super.dispose();
   }
 
@@ -122,12 +161,46 @@ class _HomePageState extends State<HomePage> {
     }
     try {
       final data = await widget.appState.api.fetchDashboard();
+      // 仓位对应关系需要药品列表；失败时保留上一次成功的数据，不影响首页其余内容。
+      List<Medicine>? medicines;
+      try {
+        medicines = await widget.appState.api.fetchMedicines();
+      } catch (_) {
+        medicines = null;
+      }
       if (!mounted) return;
+      final Map<int, String> names = data.slotNames;
+      if (!_slotNamesDirty) {
+        for (final int slot in <int>[1, 2, 3]) {
+          final String nextName = slotDisplayName(slot, names);
+          final TextEditingController ctrl = _slotNameCtrls[slot]!;
+          if (ctrl.text != nextName) ctrl.text = nextName;
+        }
+      }
+      widget.appState.applySlotNames(names);
       setState(() {
         _data = data;
+        if (medicines != null) _medicines = medicines;
+        _slotNames = Map<int, String>.of(names);
+        _lastLoadedAt = DateTime.now();
         _loading = false;
         _error = null;
       });
+      // 先把「每日到点 + 漏服自查」交给 Android 系统闹钟（App 关闭/熄屏仍会响），
+      // 再同步前台本地通知；已由系统闹钟覆盖的 reminder/missed 不会重复弹。
+      widget.appState.applyMissedGraceSeconds(data.missedGraceSeconds);
+      await widget.appState.syncScheduledDoseReminders(_medicines);
+      // 按 reminder id 去重地发本地通知（不是远程推送；失败不影响页面）。
+      unawaited(
+        widget.appState.syncDueReminderNotifications(data.dueReminders),
+      );
+      unawaited(widget.appState.syncEventNotifications(data.todayEvents));
+      unawaited(
+        widget.appState.syncEnvironmentAlertNotification(
+          data.environment,
+          data.environmentAlerts,
+        ),
+      );
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -143,148 +216,16 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _refreshDevice() async {
-    if (_deviceBusy || _opening) return;
-    setState(() {
-      _deviceBusy = true;
-      _deviceError = null;
-    });
-    try {
-      final device = await widget.appState.api.fetchDeviceState();
-      if (!mounted) return;
-      setState(() {
-        _deviceBusy = false;
-        final data = _data;
-        if (data != null) _data = data.copyWith(device: device);
-      });
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _deviceBusy = false;
-        _deviceError = e.message;
-      });
-    }
-  }
-
-  // ---------------------------------------------------------------------------
-  // 开盖：POST /api/device/open → 轮询 GET /api/device/state
-  // ---------------------------------------------------------------------------
-
-  Future<void> _openLid() async {
-    if (_opening) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('确认打开药盒？'),
-        content: const Text(
-          '将调用 POST /api/device/open，把“开盖”命令加入网关队列，由设备轮询执行。\n\n'
-          'mock 模式会自动模拟开盖并在几秒后回关；真机模式需要 S3 在线拉取命令并上报状态。\n\n'
-          '开盖只用于取药，不会自动标记为已服用。',
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认开盖'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-
-    setState(() {
-      _opening = true;
-      _deviceError = null;
-      _openStatus = '正在发送开盖指令…';
-      _sawOpen = false;
-      _pollCount = 0;
-    });
-
-    try {
-      final commandId = await widget.appState.api.openDevice(reason: 'manual');
-      if (!mounted) return;
-      setState(() {
-        _openStatus =
-            '开盖指令已发送${commandId != null ? '（命令 #$commandId）' : ''}，正在等待药盒状态更新…';
-      });
-      _startPolling();
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _opening = false;
-        _openStatus = null;
-        _deviceError = e.message;
-      });
-    }
-  }
-
-  void _startPolling() {
-    _pollTimer?.cancel();
-    _pollTick();
-    _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) => _pollTick());
-  }
-
-  Future<void> _pollTick() async {
-    if (_pollBusy || !mounted) return;
-    _pollBusy = true;
-    _pollCount++;
-    try {
-      final device = await widget.appState.api.fetchDeviceState();
-      if (!mounted) return;
-      final opened = device.isOpen;
-      if (opened) _sawOpen = true;
-      setState(() {
-        final data = _data;
-        if (data != null) _data = data.copyWith(device: device);
-        _deviceError = null;
-        if (opened) {
-          _openStatus = '药盒已打开（${device.modeLabel}），几秒后会自动关闭，正在等待合盖…';
-        } else if (_sawOpen) {
-          _openStatus = '药盒已关闭，开盖流程完成。';
-        } else {
-          _openStatus = '正在等待药盒上报“已打开”…（第 $_pollCount 次检查）';
-        }
-      });
-      if (_sawOpen && !opened) {
-        _stopPolling(timedOut: false);
-      } else if (_pollCount >= _maxPollTicks) {
-        _stopPolling(timedOut: !_sawOpen);
-      }
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      if (_pollCount >= _maxPollTicks) {
-        setState(() => _deviceError = '轮询设备状态失败：${e.message}');
-        _stopPolling(timedOut: !_sawOpen);
-      }
-    } finally {
-      _pollBusy = false;
-    }
-  }
-
-  void _stopPolling({required bool timedOut}) {
-    _pollTimer?.cancel();
-    _pollTimer = null;
-    if (!mounted) return;
-    setState(() {
-      _opening = false;
-      if (timedOut) {
-        _openStatus =
-            '已发送开盖指令，但 $_maxPollTicks 秒内没有看到“已打开”：mock 模式请稍后重试；'
-            '真机模式需 S3 轮询 /api/device/command 并上报 /api/device/state。';
-      }
-    });
-    // 开盖会产生 opened 事件，顺带刷新今日记录。
-    unawaited(_load(showSpinner: false));
-  }
-
   // ---------------------------------------------------------------------------
   // 三仓舵机：POST /api/device/servo（只入队，等 dashboard 的 servo_states 更新）
   // ---------------------------------------------------------------------------
 
   bool get _servoBusy => _servoBusySlot != null;
+
+  /// 仓位名用于按钮/提示文案：默认“左仓”保持原样；自定义“降压药”补成“降压药仓”，
+  /// 避免出现“左仓药仓”这种叠字。
+  String _slotPhrase(String name) =>
+      name.contains('仓') ? name : '$name仓';
 
   Future<void> _commandServo(int slot, String action) async {
     if (_servoBusy) return;
@@ -299,14 +240,17 @@ class _HomePageState extends State<HomePage> {
         action: action,
       );
       if (!mounted) return;
+      final String slotName = slotDisplayName(slot, _slotNames);
+      final String slotPhrase = _slotPhrase(slotName);
       setState(() {
         _servoBusySlot = null;
         _servoBusyAction = null;
         // 只提示“已发送”，不把本地状态改成已打开；真实状态等药盒回报。
-        _servoStatus =
-            '命令已发送，等待药盒执行（${servoSlotLabel(slot)} · '
-            '${action == 'open' ? '打开' : '关闭'}，命令 #$commandId）。'
-            '下拉刷新可查看最新仓位状态。';
+        _servoStatus = action == 'open'
+            ? '已发送“打开$slotPhrase”命令（命令 #$commandId）；'
+                  '功放会播报“$slotName已打开”，真实状态等药盒回报。'
+            : '已发送“关闭$slotPhrase”命令（命令 #$commandId）；'
+                  '功放会播报“$slotName已关闭”，真实状态等药盒回报。';
       });
     } on ApiException catch (e) {
       if (!mounted) return;
@@ -563,11 +507,41 @@ class _HomePageState extends State<HomePage> {
   }
 
   // ---------------------------------------------------------------------------
+  // 到点自动提醒：POST /api/reminders/ack（只关闭提醒，不写 taken 记录）
+  // ---------------------------------------------------------------------------
+
+  Future<void> _ackDueReminder(DueReminder reminder) async {
+    if (_ackingReminderId != null) return;
+    if (reminder.id <= 0) {
+      _showSnack('这条提醒缺少有效 id，无法确认；请下拉刷新后重试。');
+      return;
+    }
+    setState(() => _ackingReminderId = reminder.id);
+    try {
+      await widget.appState.api.ackReminder(reminder.id);
+      if (!mounted) return;
+      setState(() => _ackingReminderId = null);
+      unawaited(widget.appState.cancelReminderNotification(reminder.id));
+      _showSnack('已确认提醒：${reminder.displayName}（只关闭提醒，不算已服药）');
+      unawaited(_load(showSpinner: false));
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _ackingReminderId = null);
+      _showSnack(e.message);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _ackingReminderId = null);
+      _showSnack('确认提醒失败：$e');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // UI
   // ---------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
     if (_loading && _data == null) {
       return const LoadingView(message: '正在加载首页数据…');
     }
@@ -575,6 +549,11 @@ class _HomePageState extends State<HomePage> {
       return ListView(
         padding: const EdgeInsets.all(16),
         children: <Widget>[
+          Align(
+            alignment: Alignment.centerLeft,
+            child: _buildGatewayStatusPill(theme),
+          ),
+          const SizedBox(height: 10),
           ErrorView(
             title: '无法加载首页',
             message: _error!,
@@ -585,12 +564,6 @@ class _HomePageState extends State<HomePage> {
               label: const Text('去设置网关'),
             ),
           ),
-          const SizedBox(height: 12),
-          Text(
-            '当前网关：${widget.appState.baseUrl}',
-            style: Theme.of(context).textTheme.bodySmall,
-            textAlign: TextAlign.center,
-          ),
         ],
       );
     }
@@ -599,21 +572,17 @@ class _HomePageState extends State<HomePage> {
     if (data == null) {
       return const SizedBox.shrink();
     }
-    final theme = Theme.of(context);
-
     return RefreshIndicator(
       onRefresh: () => _load(showSpinner: false),
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: <Widget>[
-          Text(
-            '网关：${widget.appState.baseUrl}',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: _buildGatewayStatusPill(theme),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           if (_error != null) ...<Widget>[
             ErrorView(
               title: '刷新失败（显示的是上次数据）',
@@ -622,11 +591,15 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 12),
           ],
-          _buildDeviceCard(theme, data),
-          const SizedBox(height: 12),
+          if (data.dueReminders.isNotEmpty) ...<Widget>[
+            _buildDueRemindersCard(theme, data),
+            const SizedBox(height: 12),
+          ],
           _buildNextDoseCard(theme, data),
           const SizedBox(height: 12),
           _buildAssistantCard(theme),
+          const SizedBox(height: 12),
+          _buildServoCard(theme, data),
           const SizedBox(height: 12),
           _buildActions(theme),
           if (_reminderText != null) ...<Widget>[
@@ -634,7 +607,7 @@ class _HomePageState extends State<HomePage> {
             _buildReminderCard(theme),
           ],
           const SizedBox(height: 12),
-          _buildServoCard(theme, data),
+          _buildSlotManageCard(theme),
           const SizedBox(height: 12),
           _buildEnvironmentCard(theme, data),
           const SizedBox(height: 12),
@@ -644,140 +617,330 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildDeviceCard(ThemeData theme, DashboardData data) {
-    final DeviceInfo device = data.device;
-    final FaceCheckin? face = data.lastFaceCheckin;
-    final cs = theme.colorScheme;
-    return InfoCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Icon(Icons.sensors, color: cs.primary),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '药盒设备',
-                  style: theme.textTheme.titleMedium?.copyWith(
+  /// 首页顶部只留一个小状态标签：● 已连接 / ● 演示模式（Mock） / ● 离线。
+  /// 网关 URL、端口和 Mock 细节收进点开的详情或设置页，避免首行噪音。
+  ({String label, Color background, Color foreground}) _gatewayStatus(
+    ThemeData theme,
+  ) {
+    final ColorScheme cs = theme.colorScheme;
+    if (_error != null) {
+      return (
+        label: '● 离线',
+        background: cs.errorContainer,
+        foreground: cs.onErrorContainer,
+      );
+    }
+    if (_data?.device.mode == 'mock') {
+      return (
+        label: '● 演示模式（Mock）',
+        background: cs.tertiaryContainer,
+        foreground: cs.onTertiaryContainer,
+      );
+    }
+    return (
+      label: '● 已连接',
+      background: cs.primaryContainer,
+      foreground: cs.onPrimaryContainer,
+    );
+  }
+
+  Widget _buildGatewayStatusPill(ThemeData theme) {
+    final status = _gatewayStatus(theme);
+    return Tooltip(
+      message: '点开查看网关地址与连接信息',
+      child: InkWell(
+        key: const Key('home_gateway_status_badge'),
+        borderRadius: BorderRadius.circular(999),
+        onTap: _showGatewayDetails,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: StatusBadge(
+            label: status.label,
+            background: status.background,
+            foreground: status.foreground,
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showGatewayDetails() {
+    final ThemeData theme = Theme.of(context);
+    final status = _gatewayStatus(theme);
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (BuildContext ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              20,
+              4,
+              20,
+              20 + MediaQuery.of(ctx).viewInsets.bottom,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  '网关与连接',
+                  style: theme.textTheme.titleLarge?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-              ),
-              StatusBadge(
-                label: device.online ? '在线' : '离线',
-                icon: device.online ? Icons.wifi : Icons.wifi_off,
-                background: device.online
-                    ? cs.primaryContainer
-                    : cs.errorContainer,
-                foreground: device.online
-                    ? cs.onPrimaryContainer
-                    : cs.onErrorContainer,
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          InfoRow(label: '设备 ID', value: device.id),
-          InfoRow(label: '盒盖', value: device.lidLabel),
-          InfoRow(label: '模式', value: device.modeLabel),
-          InfoRow(label: '最后上报', value: lastSeenLabel(device.lastSeen)),
-          InfoRow(
-            label: '最近人脸识别',
-            value: face == null
-                ? '暂无（识别到人只作提醒，不代表已服药）'
-                : '${face.displayName} · 相似度 ${(face.similarity * 100).toStringAsFixed(0)}% · ${formatDateTime(face.createdAt)}',
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Row(
-              children: <Widget>[
-                Icon(
-                  device.isOpen ? Icons.lock_open : Icons.lock_outline,
-                  size: 16,
-                  color: device.isOpen ? cs.tertiary : cs.onSurfaceVariant,
+                const SizedBox(height: 8),
+                InfoRow(label: '网关地址', value: widget.appState.baseUrl),
+                InfoRow(
+                  label: '连接状态',
+                  value: status.label.replaceFirst('● ', ''),
                 ),
-                const SizedBox(width: 6),
+                InfoRow(
+                  label: '药盒设备信息',
+                  value: '已移至「设置」页的“药盒设备”卡片',
+                ),
+                InfoRow(
+                  label: '最后刷新',
+                  value: _lastLoadedAt == null
+                      ? '尚未成功刷新'
+                      : formatDateTime(_lastLoadedAt!.toIso8601String()),
+                ),
+                const SizedBox(height: 6),
                 Text(
-                  device.isOpen ? '盒盖当前：已打开' : '盒盖当前：${device.lidLabel}',
+                  '首页只显示连接状态标签；网关地址、端口、Mock 标识和药盒设备详情都收在“设置”页。'
+                  '需要改网关地址请去设置。',
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: device.isOpen ? cs.tertiary : cs.onSurfaceVariant,
+                    color: theme.colorScheme.onSurfaceVariant,
+                    height: 1.4,
                   ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: <Widget>[
+                    TextButton(
+                      key: const Key('home_gateway_details_close'),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: const Text('关闭'),
+                    ),
+                    const Spacer(),
+                    FilledButton.icon(
+                      key: const Key('home_gateway_details_settings'),
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        widget.onNavigateTab(3);
+                      },
+                      icon: const Icon(Icons.settings_outlined),
+                      label: const Text('去设置'),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
-          if (device.mode == 'mock')
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                'mock 模拟设备：开盖后 lid 变 open，几秒后自动回 closed。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
-            ),
-          const SizedBox(height: 12),
+        );
+      },
+    );
+  }
+
+  Future<void> _saveSlotNames() async {
+    if (_savingSlotNames) return;
+    final Map<int, String> next = <int, String>{};
+    for (final int slot in <int>[1, 2, 3]) {
+      final String name = _slotNameCtrls[slot]!.text.trim();
+      if (name.isEmpty) {
+        _showSnack('仓位 $slot 的名称不能为空');
+        return;
+      }
+      if (name.length > 20) {
+        _showSnack('仓位名称最多 20 个字');
+        return;
+      }
+      next[slot] = name;
+    }
+    setState(() => _savingSlotNames = true);
+    try {
+      final Map<int, String> saved =
+          await widget.appState.api.updateSlotNames(next);
+      if (!mounted) return;
+      setState(() {
+        _savingSlotNames = false;
+        _slotNames = Map<int, String>.of(saved);
+        _slotNamesDirty = false;
+        for (final int slot in <int>[1, 2, 3]) {
+          final String name = slotDisplayName(slot, saved);
+          if (_slotNameCtrls[slot]!.text != name) {
+            _slotNameCtrls[slot]!.text = name;
+          }
+        }
+      });
+      widget.appState.applySlotNames(saved);
+      _showSnack('仓位名称已保存；开仓时功放会播报新名称');
+      unawaited(_load(showSpinner: false));
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _savingSlotNames = false);
+      _showSnack('保存仓位名称失败：${e.message}');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _savingSlotNames = false);
+      _showSnack('保存仓位名称失败：$e');
+    }
+  }
+
+  /// 顶部“该吃药了”提醒卡：展示 dashboard.due_reminders（今天待确认的自动提醒）。
+  /// 每条“知道了”只调用 /api/reminders/ack 关闭提醒；不会写 taken，
+  /// 已服药仍走下方“标记已服用”→ POST /api/events（type=taken）。
+  Widget _buildDueRemindersCard(ThemeData theme, DashboardData data) {
+    final cs = theme.colorScheme;
+    final reminders = data.dueReminders;
+    return Container(
+      key: const Key('home_due_reminders_card'),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: cs.errorContainer,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: cs.error.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
           Row(
             children: <Widget>[
+              Icon(Icons.notifications_active, color: cs.onErrorContainer),
+              const SizedBox(width: 8),
               Expanded(
-                child: FilledButton.icon(
-                  onPressed: _opening ? null : _openLid,
-                  icon: _opening
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.lock_open),
-                  label: Text(_opening ? '开盖中…' : '开盖'),
+                child: Text(
+                  '用药提醒（${reminders.length}）',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    color: cs.onErrorContainer,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                onPressed: (_opening || _deviceBusy) ? null : _refreshDevice,
-                icon: _deviceBusy
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh),
-                label: const Text('刷新状态'),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: cs.error,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '待确认',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: cs.onError,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ),
             ],
           ),
-          if (_openStatus != null) ...<Widget>[
-            const SizedBox(height: 10),
-            BannerMessage(icon: Icons.info_outline, text: _openStatus!),
-          ],
-          if (_deviceError != null) ...<Widget>[
-            const SizedBox(height: 10),
-            BannerMessage(
-              icon: Icons.error_outline,
-              text: _deviceError!,
-              background: cs.errorContainer,
-              foreground: cs.onErrorContainer,
+          const SizedBox(height: 4),
+          Text(
+            '来自网关的到点提醒。点“知道了”只关闭提醒，不会记为已服药；'
+            '服药后请在下方用“标记已服用”单独记录。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onErrorContainer,
+              height: 1.4,
             ),
-          ],
+          ),
+          for (final DueReminder reminder in reminders)
+            _buildDueReminderRow(theme, reminder),
         ],
       ),
     );
   }
 
-  /// “药盒三仓”：左/中/右各一行，显示 state/角度，按钮只发命令不本地改状态。
-  Widget _buildServoCard(ThemeData theme, DashboardData data) {
+  Widget _buildDueReminderRow(ThemeData theme, DueReminder reminder) {
     final cs = theme.colorScheme;
-    final states = data.servoStates;
-    final bySlot = <int, ServoState>{
-      for (final ServoState s in states) s.slot: s,
+    final bool busy = _ackingReminderId == reminder.id;
+    final bool disabled = _ackingReminderId != null;
+    final String time = reminder.timeLabel;
+    final String text = reminder.text.trim();
+    return Padding(
+      key: Key('due_reminder_${reminder.id}'),
+      padding: const EdgeInsets.only(top: 12),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: cs.surface,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Icon(Icons.medication_outlined, size: 20, color: cs.error),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '该吃药了：${reminder.displayName}',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (time.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 4),
+              Text(
+                '计划时间：$time',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+            if (text.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 4),
+              Text(
+                text,
+                style: theme.textTheme.bodyMedium?.copyWith(height: 1.4),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.icon(
+                key: Key('due_reminder_ack_${reminder.id}'),
+                onPressed: disabled ? null : () => _ackDueReminder(reminder),
+                icon: busy ? _tinySpinner() : const Icon(Icons.done, size: 18),
+                label: Text(busy ? '确认中…' : '知道了'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.error,
+                  foregroundColor: cs.onError,
+                  minimumSize: const Size(0, 40),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 药仓（三仓并排一行）：每个仓位一张小卡 + 一个按钮，显示对应药品；只发命令不本地改状态。
+  Widget _buildServoCard(ThemeData theme, DashboardData data) {
+    final ColorScheme cs = theme.colorScheme;
+    final Map<int, ServoState> bySlot = <int, ServoState>{
+      for (final ServoState s in data.servoStates) s.slot: s,
     };
-    final slots = <int>{
-      1,
-      2,
-      3,
-      ...bySlot.keys,
-    }.where((int s) => s > 0).toList(growable: false)..sort();
-    final hasData = states.isNotEmpty;
+    final bool hasData = data.servoStates.isNotEmpty;
+    final Map<int, List<String>> medsBySlot = <int, List<String>>{
+      1: <String>[],
+      2: <String>[],
+      3: <String>[],
+    };
+    for (final Medicine m in _medicines) {
+      final int slot = m.slot;
+      if (slot < 1 || slot > 3) continue;
+      final String name = m.name.trim().isEmpty ? '未命名药品' : m.name.trim();
+      medsBySlot[slot]!.add(m.active ? name : '$name（停用）');
+    }
+
     return InfoCard(
       key: const Key('home_servo_card'),
       child: Column(
@@ -789,7 +952,7 @@ class _HomePageState extends State<HomePage> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '药盒三仓',
+                  '药仓打开',
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
@@ -801,19 +964,18 @@ class _HomePageState extends State<HomePage> {
           ),
           const SizedBox(height: 4),
           Text(
-            '左/中/右三个药仓由舵机控制。命令只加入网关队列，真实开合以药盒回报为准'
-            '（不会在 App 里假装已打开）。',
+            '三个药仓并排显示，每仓一个开关按钮；卡上写明对应药品，开仓时功放会播报仓位名称。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: cs.onSurfaceVariant,
-              height: 1.45,
+              height: 1.4,
             ),
           ),
+          const SizedBox(height: 10),
           if (!hasData)
             Padding(
-              padding: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.only(top: 4),
               child: Text(
-                '网关未上报仓位状态（servo_states 为空）：旧版网关不支持三仓舵机，'
-                '这里暂不能发送开合命令。',
+                '网关未上报仓位状态（servo_states 为空）：旧版网关不支持三仓舵机，暂不能发送开合命令。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
                   height: 1.45,
@@ -821,8 +983,25 @@ class _HomePageState extends State<HomePage> {
               ),
             )
           else
-            for (final int slot in slots)
-              _buildServoRow(theme, slot, bySlot[slot], canSend: !_servoBusy),
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  for (final int slot in <int>[1, 2, 3]) ...<Widget>[
+                    if (slot > 1) const SizedBox(width: 8),
+                    Expanded(
+                      child: _buildServoSlotCard(
+                        theme,
+                        slot: slot,
+                        state: bySlot[slot],
+                        medicineNames: medsBySlot[slot]!,
+                        canSend: !_servoBusy,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           if (_servoStatus != null) ...<Widget>[
             const SizedBox(height: 10),
             BannerMessage(
@@ -836,222 +1015,317 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _buildServoRow(
-    ThemeData theme,
-    int slot,
-    ServoState? state, {
+  Widget _buildServoSlotCard(
+    ThemeData theme, {
+    required int slot,
+    required ServoState? state,
+    required List<String> medicineNames,
     required bool canSend,
   }) {
-    final cs = theme.colorScheme;
-    final isOpen = state?.isOpen ?? false;
-    final busyOpen = _servoBusySlot == slot && _servoBusyAction == 'open';
-    final busyClose = _servoBusySlot == slot && _servoBusyAction == 'close';
-    final angleText = state?.angle == null ? '角度未知' : '角度 ${state!.angle}°';
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
+    final ColorScheme cs = theme.colorScheme;
+    final bool isOpen = state?.isOpen ?? false;
+    final bool busyOpen = _servoBusySlot == slot && _servoBusyAction == 'open';
+    final bool busyClose = _servoBusySlot == slot && _servoBusyAction == 'close';
+    final String stateText = state == null ? '未上报' : (isOpen ? '已开' : '已关');
+    final String name = slotDisplayName(slot, _slotNames);
+    final String medText = medicineNames.isEmpty
+        ? '暂无药品'
+        : medicineNames.join('、');
+
+    return Container(
+      key: Key('home_servo_slot_$slot'),
+      padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+      ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
+          Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 3),
           Row(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
               Icon(
                 isOpen ? Icons.lock_open : Icons.lock_outline,
-                size: 16,
+                size: 14,
                 color: isOpen ? cs.tertiary : cs.onSurfaceVariant,
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 3),
               Text(
-                state?.slotLabel ?? servoSlotLabel(slot),
-                style: theme.textTheme.bodyMedium?.copyWith(
+                stateText,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: isOpen ? cs.tertiary : cs.onSurfaceVariant,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  state?.stateLabel ?? '未上报',
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: isOpen ? cs.tertiary : cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                angleText,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
             ],
+          ),
+          const SizedBox(height: 8),
+          Tooltip(
+            message: isOpen ? '关闭${_slotPhrase(name)}' : '打开${_slotPhrase(name)}',
+            child: SizedBox(
+              width: double.infinity,
+              child: isOpen
+                  ? OutlinedButton(
+                      key: Key('servo_close_$slot'),
+                      onPressed: canSend
+                          ? () => _commandServo(slot, 'close')
+                          : null,
+                      style: _servoButtonStyle,
+                      child: busyClose
+                          ? _tinySpinner()
+                          : const Text('关闭', style: TextStyle(fontSize: 12)),
+                    )
+                  : FilledButton.tonal(
+                      key: Key('servo_open_$slot'),
+                      onPressed: canSend
+                          ? () => _commandServo(slot, 'open')
+                          : null,
+                      style: _servoButtonStyle,
+                      child: busyOpen
+                          ? _tinySpinner()
+                          : const Text('打开', style: TextStyle(fontSize: 12)),
+                    ),
+            ),
           ),
           const SizedBox(height: 6),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  key: Key('servo_open_$slot'),
-                  onPressed: canSend ? () => _commandServo(slot, 'open') : null,
-                  style: _servoButtonStyle,
-                  icon: busyOpen
-                      ? _tinySpinner()
-                      : const Icon(Icons.lock_open, size: 18),
-                  label: Text(busyOpen ? '发送中…' : '打开'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  key: Key('servo_close_$slot'),
-                  onPressed: canSend
-                      ? () => _commandServo(slot, 'close')
-                      : null,
-                  style: _servoButtonStyle,
-                  icon: busyClose
-                      ? _tinySpinner()
-                      : const Icon(Icons.lock_outline, size: 18),
-                  label: Text(busyClose ? '发送中…' : '关闭'),
-                ),
-              ),
-            ],
-          ),
-          if (state?.updatedAt != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                '更新：${formatDateTime(state!.updatedAt)}',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
+          Text(
+            medText,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.25,
             ),
+          ),
         ],
       ),
     );
   }
 
-  /// “温湿度”：读数/阈值/更新时间 + 越界告警 + 最近 3 条环境告警。
-  Widget _buildEnvironmentCard(ThemeData theme, DashboardData data) {
-    final cs = theme.colorScheme;
-    final env = data.environment;
-    final allAlerts = data.environmentAlerts;
-    final alerts = _latestAlerts(allAlerts, 3);
-    final isAlert = env?.alert ?? false;
-    final tempText = env?.tempC == null
-        ? '尚未上报'
-        : '${_formatDecimal(env?.tempC)} ℃';
-    final humidityText = env?.humidityPct == null
-        ? '尚未上报'
-        : '${_formatDecimal(env?.humidityPct)} %';
+  /// 仓位管理：给 1/2/3 号仓改名；开仓播报使用此名称。名称全局生效（只有一个药盒）。
+  Widget _buildSlotManageCard(ThemeData theme) {
+    final ColorScheme cs = theme.colorScheme;
     return InfoCard(
-      key: const Key('home_environment_card'),
+      key: const Key('home_slot_manage_card'),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(Icons.thermostat_outlined, color: cs.primary),
+              Icon(Icons.edit_note, color: cs.primary),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '温湿度',
+                  '仓位管理',
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
-              if (env == null || !env.hasReading)
+              if (_slotNamesDirty)
                 StatusBadge(
-                  label: '尚未上报',
-                  icon: Icons.cloud_off_outlined,
-                  background: cs.surfaceContainerHighest,
-                  foreground: cs.onSurfaceVariant,
-                )
-              else
-                StatusBadge(
-                  label: isAlert ? '超出范围' : '正常',
-                  icon: isAlert
-                      ? Icons.warning_amber_rounded
-                      : Icons.check_circle_outline,
-                  background: isAlert ? cs.errorContainer : cs.primaryContainer,
-                  foreground: isAlert
-                      ? cs.onErrorContainer
-                      : cs.onPrimaryContainer,
+                  label: '未保存',
+                  background: cs.tertiaryContainer,
+                  foreground: cs.onTertiaryContainer,
                 ),
             ],
           ),
-          const SizedBox(height: 8),
-          InfoRow(label: '温度', value: tempText),
-          InfoRow(label: '湿度', value: humidityText),
-          InfoRow(label: '设定范围', value: _thresholdLabel(env?.thresholds)),
-          InfoRow(
-            label: '更新时间',
-            value: env?.updatedAt == null
-                ? '尚未上报'
-                : formatDateTime(env!.updatedAt),
-          ),
-          if (env == null) ...<Widget>[
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                '网关还没有温湿度数据（environment 为 null）：旧版网关或传感器未上报。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                  height: 1.45,
-                ),
-              ),
-            ),
-          ] else ...<Widget>[
-            if (!env.hasReading)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '网关只返回了环境配置，还没有温度/湿度读数。',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                    height: 1.45,
-                  ),
-                ),
-              ),
-            if (isAlert) ...<Widget>[
-              const SizedBox(height: 8),
-              BannerMessage(
-                key: const Key('environment_alert_banner'),
-                icon: Icons.warning_amber_rounded,
-                text: _environmentAlertText(env),
-                background: cs.errorContainer,
-                foreground: cs.onErrorContainer,
-              ),
-            ],
-          ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 4),
           Text(
-            '最近告警',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w600,
+            '给三个仓位起名字；首页药仓卡片显示新名称，开仓时功放播报“{名称}已打开”。'
+            '名称全局生效（只有一个药盒）。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.4,
             ),
           ),
-          const SizedBox(height: 2),
-          if (alerts.isEmpty)
-            Text(
-              '暂无告警',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: cs.onSurfaceVariant,
-              ),
-            )
-          else ...<Widget>[
-            for (final EnvironmentAlert alert in alerts)
-              _buildEnvironmentAlertRow(theme, alert),
-            if (allAlerts.length > alerts.length)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '共 ${allAlerts.length} 条告警，仅显示最近 ${alerts.length} 条。',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
-                  ),
+          const SizedBox(height: 10),
+          for (final int slot in <int>[1, 2, 3]) ...<Widget>[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: TextField(
+                key: Key('slot_name_field_$slot'),
+                controller: _slotNameCtrls[slot],
+                enabled: !_savingSlotNames,
+                maxLength: 20,
+                textInputAction: TextInputAction.next,
+                onChanged: (_) {
+                  if (!_slotNamesDirty) {
+                    setState(() => _slotNamesDirty = true);
+                  }
+                },
+                decoration: InputDecoration(
+                  labelText: '$slot 号仓名称',
+                  counterText: '',
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.label_outline),
                 ),
               ),
+            ),
+          ],
+          FilledButton.tonalIcon(
+            key: const Key('slot_names_save_button'),
+            onPressed: _savingSlotNames ? null : _saveSlotNames,
+            icon: _savingSlotNames ? _tinySpinner() : const Icon(Icons.save_outlined),
+            label: Text(_savingSlotNames ? '保存中…' : '保存仓位名称'),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '默认名：左仓 / 中仓 / 右仓；最多 20 个字。保存后会用于首页和功放播报。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 温湿度：默认只占一个摘要行；有读数时点开才显示阈值、更新时间和最近告警。
+  /// 无读数只显示“未接传感器 · 暂无读数”，不再重复“尚未上报”，也不出现 null/开发术语。
+  Widget _buildEnvironmentCard(ThemeData theme, DashboardData data) {
+    final ColorScheme cs = theme.colorScheme;
+    final EnvironmentStatus? env = data.environment;
+    final bool hasReading = env?.hasReading ?? false;
+    final bool isAlert = env?.alert ?? false;
+    final List<EnvironmentAlert> alerts = _latestAlerts(data.environmentAlerts, 3);
+    final String summaryText = hasReading
+        ? '🌡 ${_formatDecimal(env?.tempC)}℃   💧 ${_formatDecimal(env?.humidityPct)}%'
+        : '未接传感器 · 暂无读数';
+
+    return InfoCard(
+      key: const Key('home_environment_card'),
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          InkWell(
+            key: const Key('home_environment_summary'),
+            borderRadius: BorderRadius.circular(16),
+            onTap: hasReading
+                ? () => setState(() => _envExpanded = !_envExpanded)
+                : null,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    hasReading
+                        ? Icons.thermostat_outlined
+                        : Icons.sensors_off_outlined,
+                    color: isAlert ? cs.error : cs.primary,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      summaryText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (hasReading) ...<Widget>[
+                    const SizedBox(width: 8),
+                    StatusBadge(
+                      label: isAlert ? '超出范围' : '正常',
+                      icon: isAlert
+                          ? Icons.warning_amber_rounded
+                          : Icons.check_circle_outline,
+                      background: isAlert
+                          ? cs.errorContainer
+                          : cs.primaryContainer,
+                      foreground: isAlert
+                          ? cs.onErrorContainer
+                          : cs.onPrimaryContainer,
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      _envExpanded ? Icons.expand_less : Icons.expand_more,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          if (hasReading && _envExpanded) ...<Widget>[
+            Divider(
+              height: 1,
+              color: cs.outlineVariant.withValues(alpha: 0.5),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  InfoRow(
+                    label: '设定范围',
+                    value: _thresholdLabel(env?.thresholds),
+                  ),
+                  InfoRow(
+                    label: '更新时间',
+                    value: env?.updatedAt == null
+                        ? '暂无'
+                        : formatDateTime(env!.updatedAt),
+                  ),
+                  if (isAlert) ...<Widget>[
+                    const SizedBox(height: 6),
+                    BannerMessage(
+                      key: const Key('environment_alert_banner'),
+                      icon: Icons.warning_amber_rounded,
+                      text: _environmentAlertText(env!),
+                      background: cs.errorContainer,
+                      foreground: cs.onErrorContainer,
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Text(
+                    '最近告警',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (alerts.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        '最近没有环境告警。',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    )
+                  else
+                    for (final EnvironmentAlert alert in alerts)
+                      _buildEnvironmentAlertRow(theme, alert),
+                  if (data.environmentAlerts.length > alerts.length)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        '共 ${data.environmentAlerts.length} 条告警，仅显示最近 ${alerts.length} 条。',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ],
         ],
       ),
@@ -1126,11 +1400,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 取最近 N 条告警：按 created_at 倒序（无法解析时间的保持原顺序）。
-  List<EnvironmentAlert> _latestAlerts(
+List<EnvironmentAlert> _latestAlerts(
     List<EnvironmentAlert> alerts,
     int limit,
   ) {
-    if (alerts.length <= limit) return alerts;
     final List<EnvironmentAlert> sorted = List<EnvironmentAlert>.of(alerts);
     sorted.sort((EnvironmentAlert a, EnvironmentAlert b) {
       final DateTime? ta = DateTime.tryParse(a.createdAt ?? '');
@@ -1162,6 +1435,7 @@ class _HomePageState extends State<HomePage> {
     final cs = theme.colorScheme;
     final next = data.next;
     return InfoCard(
+      key: const Key('home_next_dose_card'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -1267,6 +1541,7 @@ class _HomePageState extends State<HomePage> {
   Widget _buildActions(ThemeData theme) {
     final cs = theme.colorScheme;
     return InfoCard(
+      key: const Key('home_actions_card'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -1342,6 +1617,7 @@ class _HomePageState extends State<HomePage> {
     final cs = theme.colorScheme;
     final user = widget.appState.currentUser;
     return InfoCard(
+      key: const Key('home_assistant_card'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -1510,7 +1786,7 @@ class _HomePageState extends State<HomePage> {
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Text(
-                '今天还没有记录。服药、提醒、开盖后这里会显示。',
+                '今天还没有记录。服药、提醒、打开药盒盖后这里会显示。',
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: cs.onSurfaceVariant,
                 ),
@@ -1520,23 +1796,57 @@ class _HomePageState extends State<HomePage> {
             for (final e in events.take(5))
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    EventTypeBadge(type: e.type),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _eventLabel(e),
-                        style: theme.textTheme.bodyMedium,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                    Row(
+                      children: <Widget>[
+                        EventTypeBadge(type: e.type),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _eventLabel(e),
+                            style: theme.textTheme.bodyMedium,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        Text(
+                          formatDateTime(e.createdAt ?? e.scheduledAt),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ),
-                    Text(
-                      formatDateTime(e.createdAt ?? e.scheduledAt),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: cs.onSurfaceVariant,
+                    if (e.snapshotUrls.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6, left: 4),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Padding(
+                              padding: const EdgeInsets.only(top: 18, right: 6),
+                              child: Text(
+                                '按钮抓拍',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            Expanded(
+                              child: Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: <Widget>[
+                                  for (final String url
+                                      in e.snapshotUrls.take(3))
+                                    _buildSnapshotThumb(url),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -1552,6 +1862,86 @@ class _HomePageState extends State<HomePage> {
             ),
         ],
       ),
+    );
+  }
+
+  /// 把网关返回的相对图片地址拼成 App 当前网关地址下的完整 URL。
+  String _snapshotUrl(String raw) {
+    final String t = raw.trim();
+    if (t.startsWith('http://') || t.startsWith('https://')) return t;
+    final String base = widget.appState.baseUrl.replaceFirst(
+      RegExp(r'/+$'),
+      '',
+    );
+    return t.startsWith('/') ? '$base$t' : '$base/$t';
+  }
+
+  Widget _buildSnapshotThumb(String raw) {
+    final String url = _snapshotUrl(raw);
+    return Tooltip(
+      message: '按下按钮时的抓拍，点开看大图',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: () => _showSnapshotPreview(url),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.network(
+            url,
+            width: 64,
+            height: 64,
+            fit: BoxFit.cover,
+            errorBuilder: (BuildContext context, Object error, StackTrace? st) {
+              return Container(
+                width: 64,
+                height: 64,
+                color: const Color(0xFFE6E9E7),
+                alignment: Alignment.center,
+                child: const Icon(Icons.broken_image_outlined, size: 22),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showSnapshotPreview(String url) {
+    showDialog<void>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        return Dialog(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: 320,
+                    maxHeight: 360,
+                  ),
+                  child: Image.network(
+                    url,
+                    fit: BoxFit.contain,
+                    errorBuilder:
+                        (BuildContext context, Object error, StackTrace? st) {
+                          return const Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Text('照片加载失败，请检查与网关的连接'),
+                          );
+                        },
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('关闭'),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 

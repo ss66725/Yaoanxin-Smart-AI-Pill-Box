@@ -2,6 +2,24 @@
 
 所有重要变更记录在此。日期为团队本地开发日期。
 
+## 2026-12-26 — v1.4.3+2006 App + 提醒/仓位联动开发进展
+
+### Added
+- 药品仓位 `slot`（1/2/3，启动自动迁移旧库）、自定义仓位名 `slot_names` 与 `GET/PUT /api/slot_names`。
+- 到点提醒自动打开对应药仓（`SERVO_AUTO=1`，可配置）、合并语音播报仓位/药名/用法；确认按钮成功写入 `taken` 后自动关闭药仓并播报。
+- 手动三仓开合按仓位名语音播报（`SERVO_VOICE`）；`voice_fastpath` 固定话术快路、PCM TTS 缓存、chat 关闭深度思考；`voice_ask` 上传/合成/播放链路提速。
+- 超时漏服：`MISSED_GRACE_SECONDS` 到点写 `missed` 事件并关闭待办提醒（不再重复）；dashboard 返回 `missed_grace_seconds`。
+- 确认后摄像头抓 3 帧（0/+0.5/+1.0 秒）存 `data/confirm_snapshots/`；接口 `GET /api/confirm_snapshots/latest` 与按 event 取图。
+- 环境温湿度越界：状态迁移写 `environment_alerts`；`ENV_VOICE_ALERT` 首次越界等蜂鸣后语音播报（PCM `remind` 命令）。
+- App：药品编辑/仓位、多时间编辑器与滚动时间选择、首页重排与设备信息迁到设置、已服用/漏服/环境异常本地通知、RootShell 外壳 3 秒轮询。
+- App：Android 系统级每日提醒 + 漏服自查（`zonedSchedule`/AlarmManager）、开机恢复、精确闹钟权限、设置页“后台用药提醒”；v1.4.3 用 `flutter_timezone` 取真实 IANA 时区修复提醒不注册问题。
+- 固件：I2S 全双工 16 kHz 语音助手、`remind` 命令播放 PCM、三仓舵机、DHT11/按钮/触摸、环境越界蜂鸣；`partitions.csv` 将 app 移至 `0x210000` 避开本机坏块（storage 仍在 `0x6e6000`）。
+
+### Verified (本地 2026-12-26)
+- 网关 `pytest -q tests`：**226 passed, 1 warning**。
+- App：`flutter analyze` 0 issues；`flutter test` **100 passed**；v1.4.3+2006 release APK 构建成功（APK 不入库）。
+- **未真机验收**：自动开/关药仓、功放提醒/环境语音、确认抓拍、App 系统闹钟（含重启/Doze）、人脸筛帧与 AI 控舵机。详见 `docs/PROGRESS-2026-12-26.md` 与各子目录 README。
+
 ## v0.2.0 — 2026-12-24（当前开源基线）
 
 ### Added

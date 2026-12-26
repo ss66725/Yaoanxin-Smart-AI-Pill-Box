@@ -83,6 +83,7 @@ def run_due_reminders(
     text_builder: Callable[[dict], str],
     now: Optional[datetime] = None,
     logger: logging.Logger = logger,
+    on_created: Optional[Callable[[dict], None]] = None,
 ) -> list[dict]:
     """执行一轮到点检查（同步；可注入 now），返回本轮新占位的提醒行。
 
@@ -163,6 +164,59 @@ def run_due_reminders(
             except Exception:
                 logger.exception("自动提醒回填 audio_url 失败：reminder_id=%s", reminder["id"])
 
+        if on_created is not None:
+            try:
+                # 例：网关把自己生成的 PCM 提醒音频入队给板子喇叭播报（失败不影响提醒落库）。
+                on_created(reminder)
+            except Exception:
+                logger.exception("自动提醒 on_created 回调失败：reminder_id=%s", reminder["id"])
+
+    return created
+
+
+def run_overdue_check(
+    db_path: Any,
+    *,
+    now: Optional[datetime] = None,
+    grace_seconds: float = 600.0,
+    logger: logging.Logger = logger,
+) -> list[dict]:
+    """把超过 grace_seconds 仍 pending 的到点提醒记为漏服（写 missed 事件并关闭提醒）。
+
+    - 判定用 scheduled_for（提醒计划时间）与当前本地时间的差；
+    - 只处理 status=pending：已确认(acked)/已漏服(missed 已写，状态也为 acked)的不再重复；
+    - grace_seconds<=0 视为关闭，不生成漏服事件；异常单条只记日志继续下一条。
+    返回本轮新写入的 missed 事件列表（dict，字段同 /api/events 的 item）。
+    """
+    current = local_now(now)
+    try:
+        grace = float(grace_seconds)
+    except (TypeError, ValueError):
+        return []
+    if math.isnan(grace) or grace <= 0:
+        return []
+    created: list[dict] = []
+    for reminder in db.list_pending_scheduled_reminders(db_path):
+        raw = str(reminder.get("scheduled_for") or "")
+        try:
+            due_at = datetime.fromisoformat(raw)
+        except ValueError:
+            continue
+        if due_at.tzinfo is None:
+            due_at = due_at.astimezone()
+        if (current - due_at).total_seconds() < grace:
+            continue
+        try:
+            event = db.mark_scheduled_reminder_missed(
+                db_path,
+                int(reminder["id"]),
+                missed_at=current.isoformat(timespec="seconds"),
+            )
+        except Exception:
+            logger.exception("漏服判定写库失败：reminder_id=%s", reminder.get("id"))
+            continue
+        if event is not None:
+            created.append(event)
     return created
 
 
@@ -175,6 +229,9 @@ async def run_scheduler_loop(
     interval_seconds: float = DEFAULT_INTERVAL_SECONDS,
     now_fn: Optional[Callable[[], datetime]] = None,
     logger: logging.Logger = logger,
+    on_created: Optional[Callable[[dict], None]] = None,
+    missed_grace_seconds: Optional[float] = None,
+    on_missed: Optional[Callable[[dict], None]] = None,
 ) -> None:
     """后台协程：启动后立即检查一次，之后每 interval_seconds 检查；task.cancel() 退出。
 
@@ -194,10 +251,29 @@ async def run_scheduler_loop(
                     text_builder=text_builder,
                     now=current,
                     logger=logger,
+                    on_created=on_created,
                 )
             )
             if created:
                 logger.info("自动提醒已生成 %d 条（scheduled_for=%s）", len(created), created[0].get("scheduled_for"))
+            if missed_grace_seconds is not None:
+                missed = await asyncio.to_thread(
+                    functools.partial(
+                        run_overdue_check,
+                        db_path,
+                        now=current,
+                        grace_seconds=missed_grace_seconds,
+                        logger=logger,
+                    )
+                )
+                if missed:
+                    logger.info("漏服事件已生成 %d 条（scheduled_for=%s）", len(missed), missed[0].get("scheduled_at"))
+                    if on_missed is not None:
+                        for event in missed:
+                            try:
+                                on_missed(event)
+                            except Exception:
+                                logger.exception("漏服提醒 on_missed 回调失败：event_id=%s", event.get("id"))
         except asyncio.CancelledError:
             raise
         except Exception:

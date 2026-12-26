@@ -220,6 +220,7 @@ void button_input_poll(void)
         s_touch.change_us = now;
     }
     static int last_level = -1;
+    if (last_level < 0) last_level = raw;  // 开机先记录当前电平，不能把“初始状态”当触摸
     if ((now - s_touch.change_us) >= (int64_t)MEDBOX_TOUCH_STABLE_MS * 1000) {
         // 自锁型触摸模块：摸一下电平翻转并保持，因此“任意稳定跳变”都算一次触摸。
         if (raw != last_level) {

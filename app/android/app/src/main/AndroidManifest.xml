@@ -2,6 +2,14 @@
     <!-- 只访问局域网网关（http://<电脑IP>:8000），不需要定位/存储/相机等额外权限：
          image_picker 拍照/选图走系统相机与系统文件选择器，无需申请危险权限。 -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Android 13+（API 33+）本地用药提醒通知需要运行时权限；App 启动时请求，拒绝不影响其他功能。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- 后台定时用药提醒：系统闹钟 + 重启后恢复；App 关闭/熄屏时由 AlarmManager 触发。
+         Android 12 用 SCHEDULE_EXACT_ALARM（普通权限自动授予）；Android 13+ 用 USE_EXACT_ALARM
+         （用药提醒属于闹钟类场景，安装即授予；无 Google Play 审核问题）。 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
 
     <application
         android:label="AI 智能药盒"
@@ -30,6 +38,20 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- flutter_local_notifications 的定时通知广播与开机/升级后重排（插件文档要求）。 -->
+        <receiver
+            android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />
+        <receiver
+            android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+        </receiver>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

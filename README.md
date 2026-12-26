@@ -6,6 +6,8 @@
 
 [English overview](README_EN.md) · [架构](docs/ARCHITECTURE.md) · [项目历程](docs/PROJECT_STORY.md) · [硬件](docs/HARDWARE.md) · [API 契约](docs/API_CONTRACT-v0.2.md) · [安全边界](docs/SAFETY_AND_PRIVACY.md)
 
+> **2026-12-26 进展（以 [CHANGELOG](CHANGELOG.md) 与各子目录 README 为准）**：App 已到 v1.4.3+2006，新增药品编辑/仓位与多时间编辑器、系统级后台提醒、设备信息迁移和通知补发；网关可按仓位到点自动开仓、确认后关仓并语音播报，另有漏服、确认抓拍与环境越界语音；固件新增全双工语音与 `remind` 播报。**多数新增动作仍未真机验收**，详见 [今日进展](docs/PROGRESS-2026-12-26.md)。下面“先确认，再开盖”等段落是早期设计基线，最新自动开仓行为以 CHANGELOG 为准。
+
 > **状态先说清楚：这是一个科创营/黑客松阶段的工程原型，不是医疗器械，也不是已经通过真实药品识别验收的产品。**  
 > 软件流程、mock 流程、部分板载摄像头/人脸/抓图识药已实测；真实单舵机开盖、实体屏幕、BLE + 云端闭环等仍未验收。详见[已验证与未验收](#已验证与未验收)。
 
@@ -218,7 +220,7 @@ flutter build apk --release --split-per-abi
 ### 4) 固件与硬件
 
 - **单舵机 Arduino 骨架**：[firmware/s3-main/README.md](firmware/s3-main/README.md)；把 `medbox_s3/config.example.h` 复制为 `config.h`，填入自己的 2.4G WiFi 和网关地址。**注意：这部分的真实舵机开盖尚未完成最终验收。**
-- **摄像头/人脸实验分支**：[firmware/s3-face/README.md](firmware/s3-face/README.md)；需要 ESP-IDF + ESP-WHO；复制 `main/dev_config.example.h` 为 `main/dev_config.h`。BLE/WiFi 目前是**分时互斥**模式，不是双通道同时在线。
+- **摄像头/人脸实验分支**：[firmware/s3-face/README.md](firmware/s3-face/README.md)；需要 ESP-IDF + ESP-WHO；WiFi/网关地址配置在 `main/checkin_net.cpp` 顶部宏（换热点需同步改并重烧）。当前为纯 WiFi-only，BLE 已移出主构建并存档到 [`archive_ble/`](firmware/s3-face/archive_ble/README.md)。
 - **接线、引脚、供电与结构设计**：[docs/HARDWARE.md](docs/HARDWARE.md)。
 - **CAD / PCB**：[hardware/cad/README.md](hardware/cad/README.md)、[hardware/pcb/README.md](hardware/pcb/README.md)（设计文件/制造输出，需自行打样验证）。
 

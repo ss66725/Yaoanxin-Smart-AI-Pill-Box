@@ -151,7 +151,7 @@ void WhoCheckinApp::serial_loop()
             break;
         case 'h':
             ESP_LOGI(TAG, "e=enroll r=recognize d=delete a=auto s=frame t=net test i=status");
-            ESP_LOGI(TAG, "1/2/3=servo, k=confirm, v=voice, T=status, B=beep, b=tone, m=loopback, R=record test 5s");
+            ESP_LOGI(TAG, "1/2/3=servo, k=confirm, v=voice, T=status, B=beep, b=tone, m=loopback");
             break;
         case 'i':
             checkin_net_log_status();
@@ -187,10 +187,6 @@ void WhoCheckinApp::serial_loop()
             break;
         case 'm':
             medbox_board_test_loopback();
-            break;
-        case 'R':
-            // 录音自检（仅统计，不播放/AI）
-            medbox_board_record_test();
             break;
         case 't':
             ESP_LOGI(TAG, "network test event");

@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../api/api_client.dart';
 import '../app_state.dart';
 import '../models.dart';
-import '../utils/format_utils.dart';
+import '../widgets/reminder_times_editor.dart';
 import '../widgets/state_views.dart';
 
 /// 拍照识药：相机/相册选图 → POST /api/vision → 可编辑 name/spec/usage → 确认后 POST /api/medicines。
@@ -23,7 +23,8 @@ class _VisionPageState extends State<VisionPage> {
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _specCtrl = TextEditingController();
   final TextEditingController _usageCtrl = TextEditingController();
-  final TextEditingController _timesCtrl = TextEditingController();
+  final List<String> _times = <String>[];
+  int _slot = 1;
 
   Uint8List? _imageBytes;
   String _imageName = 'medicine.jpg';
@@ -43,7 +44,6 @@ class _VisionPageState extends State<VisionPage> {
     _nameCtrl.dispose();
     _specCtrl.dispose();
     _usageCtrl.dispose();
-    _timesCtrl.dispose();
     super.dispose();
   }
 
@@ -119,7 +119,8 @@ class _VisionPageState extends State<VisionPage> {
         _nameCtrl.clear();
         _specCtrl.clear();
         _usageCtrl.clear();
-        _timesCtrl.clear();
+        _times.clear();
+        _slot = 1;
       });
     } catch (e) {
       if (!mounted) return;
@@ -173,13 +174,6 @@ class _VisionPageState extends State<VisionPage> {
       setState(() => _formError = '药品名称必填：AI 看不清的字段不会编造，请手动填写后再保存。');
       return;
     }
-    List<String> times;
-    try {
-      times = parseTimesInput(_timesCtrl.text);
-    } on FormatException catch (e) {
-      setState(() => _formError = e.message);
-      return;
-    }
     setState(() {
       _saving = true;
       _formError = null;
@@ -189,7 +183,8 @@ class _VisionPageState extends State<VisionPage> {
         name: name,
         spec: _specCtrl.text.trim(),
         usage: _usageCtrl.text.trim(),
-        times: times,
+        times: List<String>.from(_times),
+        slot: _slot,
         active: true,
       );
       if (!mounted) return;
@@ -453,18 +448,50 @@ class _VisionPageState extends State<VisionPage> {
                       ),
                     ),
                     const SizedBox(height: 12),
-                    TextField(
-                      key: const Key('vision_times_field'),
-                      controller: _timesCtrl,
-                      enabled: !_saving,
-                      keyboardType: TextInputType.text,
+                    DropdownButtonFormField<int>(
+                      key: const Key('vision_slot_field'),
+                      // ignore: deprecated_member_use
+                      value: _slot,
                       decoration: const InputDecoration(
-                        labelText: '服药时间（可选）',
-                        hintText: '例如：08:00, 20:00',
-                        helperText: '24 小时制 HH:MM，多个用逗号分隔；支持全角数字/冒号；不填则只保存、不提醒（不默认 08:00）',
-                        helperMaxLines: 3,
-                        prefixIcon: Icon(Icons.schedule_outlined),
+                        labelText: '所在仓位',
+                        prefixIcon: Icon(Icons.inventory_2_outlined),
+                        helperText: '开仓时功放会播报这个仓位的名称；可在首页“仓位管理”改名',
                       ),
+                      items: <int>[1, 2, 3]
+                          .map(
+                            (int slot) => DropdownMenuItem<int>(
+                              value: slot,
+                              child: Text(
+                                '${widget.appState.slotName(slot)}（$slot 号仓）',
+                              ),
+                            ),
+                          )
+                          .toList(growable: false),
+                      onChanged: _saving
+                          ? null
+                          : (int? value) => setState(() => _slot = value ?? 1),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      '服药提醒时间（可选）',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    ReminderTimesEditor(
+                      key: const Key('vision_times_editor'),
+                      times: _times,
+                      enabled: !_saving,
+                      addButtonKey: const Key('vision_time_add_button'),
+                      emptyHint: '还没有提醒时间：只保存药品，不参与“下次服药”和提醒。',
+                      onChanged: (List<String> next) {
+                        setState(() {
+                          _times
+                            ..clear()
+                            ..addAll(next);
+                        });
+                      },
                     ),
                   ],
                 ),

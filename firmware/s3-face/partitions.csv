@@ -3,5 +3,5 @@
 
 nvs,       data,  nvs,      0xa000,      20K,
 phy_init,  data,  phy,      0xf000,      4K,
-factory,   app,   factory,  0x010000,    7000K,
-storage,   data,  fat,      ,            1M,
+factory,   app,   factory,  0x210000,    0x4d6000,
+storage,   data,  fat,      0x6e6000,    1M,

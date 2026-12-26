@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../api/api_client.dart';
@@ -26,12 +28,52 @@ class RootShell extends StatefulWidget {
 
 class _RootShellState extends State<RootShell> {
   int _index = 0;
+  Timer? _notificationPollTimer;
+  bool _notificationPollBusy = false;
 
   static const List<String> _titles = <String>['首页', '药品', '记录', '设置'];
+
+  @override
+  void initState() {
+    super.initState();
+    _syncNotificationPolling();
+  }
+
+  @override
+  void dispose() {
+    _notificationPollTimer?.cancel();
+    super.dispose();
+  }
+
+  /// 首页自己有 3 秒轮询（同时刷新界面和通知）；切到其他 tab 后首页会被销毁，
+  /// 由外壳接力每 3 秒只拉 dashboard 同步本地通知，避免“切到别的 tab 收不到提醒”。
+  void _syncNotificationPolling() {
+    final bool shouldPoll = widget.appState.autoRefreshEnabled && _index != 0;
+    if (shouldPoll) {
+      _notificationPollTimer ??= Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => _pollNotifications(),
+      );
+    } else {
+      _notificationPollTimer?.cancel();
+      _notificationPollTimer = null;
+    }
+  }
+
+  Future<void> _pollNotifications() async {
+    if (_notificationPollBusy || !mounted) return;
+    _notificationPollBusy = true;
+    try {
+      await widget.appState.pollDashboardForNotifications();
+    } finally {
+      _notificationPollBusy = false;
+    }
+  }
 
   void _goTab(int index) {
     if (index == _index) return;
     setState(() => _index = index);
+    _syncNotificationPolling();
   }
 
   Future<void> _openUserSwitcher() async {

@@ -60,6 +60,51 @@ class HealthInfo {
   }
 }
 
+/// 三仓默认名称（1=左仓、2=中仓、3=右仓）。用户可在首页“仓位管理”里改名。
+const Map<int, String> kDefaultSlotNames = <int, String>{
+  1: '左仓',
+  2: '中仓',
+  3: '右仓',
+};
+
+/// 归一化仓位编号：只接受 1/2/3，其余回落到 1 号仓。
+int normalizeSlot(dynamic raw, {int fallback = 1}) {
+  final int? value = _asInt(raw);
+  if (value == null || value < 1 || value > 3) return fallback;
+  return value;
+}
+
+/// 解析 `slot_names`：兼容 `[{slot,name}]` 列表和 `{ "1": "左仓" }` 映射两种形态。
+Map<int, String> parseSlotNames(dynamic raw) {
+  final Map<int, String> names = Map<int, String>.of(kDefaultSlotNames);
+  if (raw is List) {
+    for (final dynamic entry in raw) {
+      if (entry is! Map) continue;
+      final Map<String, dynamic> m = Map<String, dynamic>.from(entry);
+      final int? slot = _asInt(m['slot']);
+      if (slot == null || slot < 1 || slot > 3) continue;
+      final String name = _asString(m['name']).trim();
+      if (name.isNotEmpty) names[slot] = name;
+    }
+  } else if (raw is Map) {
+    raw.forEach((dynamic key, dynamic value) {
+      final int? slot = _asInt(key);
+      final String name = _asString(value).trim();
+      if (slot != null && slot >= 1 && slot <= 3 && name.isNotEmpty) {
+        names[slot] = name;
+      }
+    });
+  }
+  return names;
+}
+
+/// 取某仓位的显示名；没有自定义名称时回落到默认 左/中/右仓。
+String slotDisplayName(int slot, Map<int, String> names) {
+  final String custom = (names[slot] ?? '').trim();
+  if (custom.isNotEmpty) return custom;
+  return kDefaultSlotNames[slot] ?? servoSlotLabel(slot);
+}
+
 /// 药品对象（GET/POST /api/medicines 的 item）。
 class Medicine {
   const Medicine({
@@ -69,6 +114,7 @@ class Medicine {
     required this.usage,
     required this.times,
     required this.active,
+    this.slot = 1,
     this.createdAt,
     this.userId,
     this.deletedAt,
@@ -80,6 +126,8 @@ class Medicine {
   final String usage;
   final List<String> times;
   final bool active;
+  /// 仓位编号：1=左仓、2=中仓、3=右仓；旧网关没返回时默认 1 号仓。
+  final int slot;
   final String? createdAt;
   final int? userId;
 
@@ -94,6 +142,7 @@ class Medicine {
       usage: _asString(json['usage']),
       times: _asStringList(json['times']),
       active: json['active'] != false,
+      slot: normalizeSlot(json['slot']),
       createdAt: _asNullableString(json['created_at']),
       userId: _asInt(json['user_id']),
       deletedAt: _asNullableString(json['deleted_at']),
@@ -214,6 +263,7 @@ class EventRecord {
     this.createdAt,
     this.medicineName,
     this.userId,
+    this.snapshotUrls = const <String>[],
   });
 
   final int id;
@@ -226,9 +276,22 @@ class EventRecord {
   final String? medicineName;
   final int? userId;
 
+  /// 按下药盒确认按钮时抓拍的图片 URL（网关相对路径；旧版网关/其它事件为空）。
+  final List<String> snapshotUrls;
+
   String get typeLabel => eventTypeLabel(type);
 
   factory EventRecord.fromJson(Map<String, dynamic> json) {
+    final List<String> snapshots = <String>[];
+    final Object? rawSnapshots = json['snapshots'];
+    if (rawSnapshots is List) {
+      for (final Object? entry in rawSnapshots) {
+        if (entry is Map) {
+          final String url = _asString(entry['url']);
+          if (url.isNotEmpty) snapshots.add(url);
+        }
+      }
+    }
     return EventRecord(
       id: _asInt(json['id']) ?? 0,
       medicineId: _asInt(json['medicine_id']),
@@ -237,6 +300,7 @@ class EventRecord {
       createdAt: _asNullableString(json['created_at']),
       medicineName: _asNullableString(json['medicine_name']),
       userId: _asInt(json['user_id']),
+      snapshotUrls: snapshots,
     );
   }
 }
@@ -465,6 +529,113 @@ class FaceCheckin {
   }
 }
 
+/// 到点自动提醒（GET /api/dashboard 的 `due_reminders` item）。
+///
+/// 网关字段与 `db.list_due_reminders` 一致，另带药品当前名 `name`；旧版网关没有
+/// 该列表。单个字段缺失或类型不符时按空值处理，不会抛异常。
+/// 这里只描述提醒本身：ack 只关闭提醒，**不等于已服用**。
+class DueReminder {
+  const DueReminder({
+    required this.id,
+    this.userId,
+    this.medicineId,
+    this.medicineName = '',
+    this.scheduledTime = '',
+    this.text = '',
+    this.scheduledFor,
+    this.audioUrl,
+    this.status = '',
+    this.createdAt,
+    this.ackedAt,
+  });
+
+  final int id;
+  final int? userId;
+  final int? medicineId;
+
+  /// 药品名：优先网关的 `name`，兼容 `medicine_name`；药被删/老数据可能为空。
+  final String medicineName;
+
+  /// 计划时间 HH:MM（如 "08:00"）。
+  final String scheduledTime;
+
+  /// 网关生成的提醒文本（中文，可能为空）。
+  final String text;
+
+  /// 计划日期时间（ISO 字符串，可为 null）。
+  final String? scheduledFor;
+
+  /// 网关 TTS 音频（相对路径，可为 null；App 本地通知不播放它）。
+  final String? audioUrl;
+
+  /// pending / acked / 其他（未知值原样展示）。
+  final String status;
+  final String? createdAt;
+  final String? ackedAt;
+
+  bool get isPending => status.trim().toLowerCase() == 'pending';
+
+  /// 显示用药品名：没有名字时退回“药品 #id”，避免出现空白标题。
+  String get displayName {
+    final n = medicineName.trim();
+    if (n.isNotEmpty) return n;
+    if (medicineId != null) return '药品 #$medicineId';
+    return '未命名药品';
+  }
+
+  /// 显示/通知用计划时间：优先 scheduled_time，否则从 scheduled_for 取 HH:mm。
+  String get timeLabel {
+    final t = scheduledTime.trim();
+    if (t.isNotEmpty) return t;
+    final raw = scheduledFor;
+    if (raw == null) return '';
+    final match = RegExp(r'[T ](\d{1,2}):(\d{2})').firstMatch(raw);
+    if (match == null) return '';
+    return '${match.group(1)!.padLeft(2, '0')}:${match.group(2)}';
+  }
+
+  String get statusLabel {
+    switch (status.trim().toLowerCase()) {
+      case 'pending':
+        return '待确认';
+      case 'acked':
+        return '已确认';
+      case 'taken':
+        return '已服用';
+      case 'missed':
+        return '已漏服';
+      default:
+        return status.trim();
+    }
+  }
+
+  factory DueReminder.fromJson(Map<String, dynamic> json) {
+    String pickName() {
+      for (final String key in const <String>['name', 'medicine_name']) {
+        final v = json[key];
+        if (v == null) continue;
+        final s = v.toString().trim();
+        if (s.isNotEmpty) return s;
+      }
+      return '';
+    }
+
+    return DueReminder(
+      id: _asInt(json['id']) ?? 0,
+      userId: _asInt(json['user_id']),
+      medicineId: _asInt(json['medicine_id']),
+      medicineName: pickName(),
+      scheduledTime: _asString(json['scheduled_time']).trim(),
+      text: _asString(json['text']).trim(),
+      scheduledFor: _asNullableString(json['scheduled_for']),
+      audioUrl: _asNullableString(json['audio_url']),
+      status: _asString(json['status']).trim(),
+      createdAt: _asNullableString(json['created_at']),
+      ackedAt: _asNullableString(json['acked_at']),
+    );
+  }
+}
+
 class DashboardData {
   const DashboardData({
     required this.device,
@@ -475,6 +646,9 @@ class DashboardData {
     this.environment,
     this.environmentAlerts = const <EnvironmentAlert>[],
     this.lastFaceCheckin,
+    this.dueReminders = const <DueReminder>[],
+    this.slotNames = kDefaultSlotNames,
+    this.missedGraceSeconds = 600,
   });
 
   final DeviceInfo device;
@@ -494,12 +668,24 @@ class DashboardData {
   /// 最近一次人脸识别（旧版网关/从未识别时为 null）。仅表示“识别到谁”，不代表已服药。
   final FaceCheckin? lastFaceCheckin;
 
+  /// 今天待确认的到点自动提醒（旧版网关没有 `due_reminders` 时为空列表）。
+  final List<DueReminder> dueReminders;
+
+  /// 全局仓位名称（1/2/3）；旧网关没有 `slot_names` 时使用默认 左/中/右仓。
+  final Map<int, String> slotNames;
+
+  /// 到点后多久未确认算漏服（秒）；旧网关没有该字段时按 600 秒。
+  final int missedGraceSeconds;
+
   DashboardData copyWith({
     DeviceInfo? device,
     List<ServoState>? servoStates,
     EnvironmentStatus? environment,
     List<EnvironmentAlert>? environmentAlerts,
     FaceCheckin? lastFaceCheckin,
+    List<DueReminder>? dueReminders,
+    Map<int, String>? slotNames,
+    int? missedGraceSeconds,
   }) {
     return DashboardData(
       device: device ?? this.device,
@@ -510,6 +696,9 @@ class DashboardData {
       environment: environment ?? this.environment,
       environmentAlerts: environmentAlerts ?? this.environmentAlerts,
       lastFaceCheckin: lastFaceCheckin ?? this.lastFaceCheckin,
+      dueReminders: dueReminders ?? this.dueReminders,
+      slotNames: slotNames ?? this.slotNames,
+      missedGraceSeconds: missedGraceSeconds ?? this.missedGraceSeconds,
     );
   }
 
@@ -518,6 +707,7 @@ class DashboardData {
     final servoRaw = json['servo_states'];
     final environmentRaw = json['environment'];
     final alertsRaw = json['environment_alerts'];
+    final dueRaw = json['due_reminders'];
     return DashboardData(
       device: DeviceInfo.fromJson(_asMap(json['device'])),
       medicinesCount: _asInt(json['medicines_count']) ?? 0,
@@ -546,6 +736,16 @@ class DashboardData {
       lastFaceCheckin: json['last_face_checkin'] is Map
           ? FaceCheckin.fromJson(_asMap(json['last_face_checkin']))
           : null,
+      dueReminders: dueRaw is List
+          ? dueRaw
+                .whereType<Map>()
+                .map((e) => DueReminder.fromJson(_asMap(e)))
+                .toList(growable: false)
+          : const <DueReminder>[],
+      slotNames: parseSlotNames(json['slot_names']),
+      missedGraceSeconds: (_asInt(json['missed_grace_seconds']) ?? 600)
+          .clamp(0, 86400)
+          .toInt(),
     );
   }
 }
@@ -590,6 +790,7 @@ class ChatMessage {
     required this.role,
     required this.content,
     this.createdAt,
+    this.source = 'text',
   });
 
   final int id;
@@ -598,9 +799,18 @@ class ChatMessage {
   final String content;
   final String? createdAt;
 
+  /// 消息来源：`text`（文字输入）或 `voice`（手机语音提问/设备语音回复）。
+  /// 旧网关没有该字段，默认按 text 处理；未知/异常值也回退 text。
+  final String source;
+
   bool get isUser => role == 'user';
 
   String get roleLabel => isUser ? '我' : 'AI 助手';
+
+  bool get isVoice => source == 'voice';
+
+  /// 语音消息的来源标签；文字消息返回空串（界面不显示标签）。
+  String get voiceLabel => isVoice ? (isUser ? '语音提问' : '语音回复') : '';
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     return ChatMessage(
@@ -609,8 +819,15 @@ class ChatMessage {
       role: _asString(json['role']),
       content: _asString(json['content']),
       createdAt: _asNullableString(json['created_at']),
+      source: _normalizeChatSource(json['source']),
     );
   }
+}
+
+/// 对话来源容错：仅识别字符串 `voice`（忽略大小写/空白），其他一律回退 `text`。
+String _normalizeChatSource(dynamic value) {
+  if (value is String && value.trim().toLowerCase() == 'voice') return 'voice';
+  return 'text';
 }
 
 /// POST /api/chat 的返回。

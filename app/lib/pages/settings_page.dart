@@ -4,6 +4,7 @@ import '../api/api_client.dart';
 import '../app_state.dart';
 import '../models.dart';
 import '../utils/format_utils.dart';
+import '../widgets/device_info_card.dart';
 import '../widgets/state_views.dart';
 
 /// 设置页：编辑/保存网关 URL（shared_preferences）、测试连接 GET /api/health、连接提示。
@@ -27,6 +28,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   bool _addingUser = false;
   String? _userFormError;
+  bool _reschedulingReminders = false;
+  bool _requestingReminderPermissions = false;
 
   String? _testedUrl;
   HealthInfo? _health;
@@ -120,6 +123,34 @@ class _SettingsPageState extends State<SettingsPage> {
     if (!mounted) return;
     _showSnack(
       ok ? '已刷新用药人列表' : '刷新用药人失败：${widget.appState.usersError ?? '网关未返回用药人'}',
+    );
+  }
+
+  Future<void> _rescheduleReminders() async {
+    if (_reschedulingReminders || _requestingReminderPermissions) return;
+    setState(() => _reschedulingReminders = true);
+    final int count = await widget.appState.refreshScheduledDoseReminders();
+    if (!mounted) return;
+    setState(() => _reschedulingReminders = false);
+    _showSnack(
+      count > 0
+          ? '已重新安排 $count 条后台系统提醒；App 关闭/熄屏时由系统闹钟触发'
+          : '未能安排后台提醒：请确认已连接网关、药品有提醒时间，并允许通知/闹钟权限',
+    );
+  }
+
+  Future<void> _requestReminderPermissions() async {
+    if (_reschedulingReminders || _requestingReminderPermissions) return;
+    setState(() => _requestingReminderPermissions = true);
+    final bool exactOk = await widget.appState
+        .requestBackgroundReminderPermissions();
+    final int count = await widget.appState.refreshScheduledDoseReminders();
+    if (!mounted) return;
+    setState(() => _requestingReminderPermissions = false);
+    _showSnack(
+      exactOk
+          ? '权限已就绪，已重新安排 $count 条后台系统提醒'
+          : '精确闹钟权限未开启：后台提醒可能延迟；请在系统设置允许本 App 的“闹钟和提醒”与通知',
     );
   }
 
@@ -338,6 +369,10 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ],
         const SizedBox(height: 12),
+        DeviceInfoCard(appState: widget.appState),
+        const SizedBox(height: 12),
+        _buildBackgroundReminderCard(theme),
+        const SizedBox(height: 12),
         InfoCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -428,6 +463,117 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ),
       ],
+    );
+  }
+
+  /// 说明 + 诊断后台系统闹钟：App 关闭/熄屏时靠 Android AlarmManager 触发。
+  /// 不是远程推送；如不响，通常需要允许通知、闹钟和提醒、后台运行。
+  Widget _buildBackgroundReminderCard(ThemeData theme) {
+    final ColorScheme cs = theme.colorScheme;
+    final int scheduled = widget.appState.scheduledDoseReminderCount;
+    final int followUps = widget.appState.scheduledFollowUpReminderCount;
+    final bool exact = widget.appState.exactAlarmAllowed;
+    final int grace = widget.appState.missedGraceSeconds;
+    final String graceText = grace <= 0
+        ? '未开启'
+        : (grace % 60 == 0 ? '${grace ~/ 60} 分钟' : '$grace 秒');
+    final bool busy =
+        _reschedulingReminders || _requestingReminderPermissions;
+    return InfoCard(
+      key: const Key('settings_background_reminder_card'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.notifications_active_outlined, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '后台用药提醒',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              StatusBadge(
+                label: scheduled > 0 ? '已安排' : '未安排',
+                icon: scheduled > 0
+                    ? Icons.alarm_on_outlined
+                    : Icons.alarm_off_outlined,
+                background: scheduled > 0
+                    ? cs.primaryContainer
+                    : cs.surfaceContainerHighest,
+                foreground: scheduled > 0
+                    ? cs.onPrimaryContainer
+                    : cs.onSurfaceVariant,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'App 关闭/熄屏后，由 Android 系统闹钟每天触发用药提醒（不是远程推送）。'
+            '到点后 $graceText 未确认时，再发一条“漏服自查”提醒。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 8),
+          InfoRow(
+            label: '每日到点提醒',
+            value: scheduled > 0 ? '已交给系统 $scheduled 个' : '尚未安排',
+          ),
+          InfoRow(
+            label: '漏服自查提醒',
+            value: followUps > 0 ? '已交给系统 $followUps 个' : '未安排',
+          ),
+          if (!exact) ...<Widget>[
+            const SizedBox(height: 6),
+            BannerMessage(
+              icon: Icons.warning_amber_rounded,
+              text: '精确闹钟权限未开启：后台提醒可能延迟。请点下方按钮申请，'
+                  '或到系统设置允许本 App 的“闹钟和提醒”。',
+              background: cs.errorContainer,
+              foreground: cs.onErrorContainer,
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              FilledButton.tonalIcon(
+                key: const Key('settings_reschedule_reminders_button'),
+                onPressed: busy ? null : _rescheduleReminders,
+                icon: _reschedulingReminders
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.alarm_add_outlined, size: 18),
+                label: Text(_reschedulingReminders ? '安排中…' : '重新安排后台提醒'),
+              ),
+              OutlinedButton.icon(
+                key: const Key('settings_reminder_permissions_button'),
+                onPressed: busy ? null : _requestReminderPermissions,
+                icon: const Icon(Icons.notifications_outlined, size: 18),
+                label: Text(_requestingReminderPermissions ? '请求中…' : '允许通知 / 闹钟'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '如果熄屏后仍不响：请在系统设置允许本 App 的“通知”“闹钟和提醒”，'
+            '关闭电池省电限制/后台限制；部分手机还需允许自启动。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
+        ],
+      ),
     );
   }
 

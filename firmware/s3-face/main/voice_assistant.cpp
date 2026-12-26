@@ -80,7 +80,7 @@ enum VoiceState {
 enum VoiceEvent {
     kEventTouch = 0,
     kEventBeep,
-    kEventRecordOnly,
+    kEventRemind,
 };
 
 std::atomic<int> s_state{kIdle};
@@ -98,6 +98,7 @@ TaskHandle_t s_task = nullptr;
 char s_gateway[192] = {};
 char s_ask_url[224] = {};
 char s_http_resp[kHttpRespMax] = {};
+char s_remind_url[256] = {};
 
 const char *state_name(int st)
 {
@@ -136,60 +137,46 @@ void fail(esp_err_t err, const char *what)
 // ---------------------------------------------------------------------------
 esp_err_t i2s_init()
 {
-    // TX（MAX98357）与 RX（INMP441）各用独立 I2S 控制器，不共享时钟：
-    // 之前全双工共用 BCLK/WS 时功放收到的是被麦克风时序牵制的时钟，输出持续杂音。
-    i2s_chan_config_t tx_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    tx_cfg.dma_desc_num = 4;
-    tx_cfg.dma_frame_num = 240;
-    i2s_chan_config_t rx_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    rx_cfg.dma_desc_num = 4;
-    rx_cfg.dma_frame_num = 240;
+    // MAX98357 (DOUT) 和 INMP441 (DIN) 共用 BCLK/WS 两根线。一对分享同一组时钟的通道
+    // 必须用“同一个 I2S 控制器 + 完全相同的配置”构成全双工：之前 TX=I2S0 / RX=I2S1
+    // 各自当 master 会把同一对 GPIO 抢过去，导致录音全 0、播放不出声。
+    //
+    // 统一用 32-bit 时隙立体声、16 kHz：BCLK = 16000 × 32 × 2 = 1.024 MHz（每帧 64 个 BCLK）。
+    //   - INMP441: 24-bit 数据左对齐在 32-bit 槽里，需要 64 个 SCK/帧 → 满足；
+    //   - MAX98357: 要求 BCLK/LRCLK = 32 / 48 / 64 → 64 满足（16-bit 时隙只有 32/帧也能响，
+    //     但 INMP441 只拿到 16-bit 槽收不到数据）。
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 4;
+    chan_cfg.dma_frame_num = 128;  // 128 帧 × 8 字节 = 1024 字节/DMA 描述符
 
-    esp_err_t err = i2s_new_channel(&tx_cfg, &s_tx, nullptr);
+    esp_err_t err = i2s_new_channel(&chan_cfg, &s_tx, &s_rx);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2s_new_channel TX failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    err = i2s_new_channel(&rx_cfg, nullptr, &s_rx);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2s_new_channel RX failed: %s", esp_err_to_name(err));
-        i2s_del_channel(s_tx); s_tx = nullptr;
+        ESP_LOGE(TAG, "i2s_new_channel failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    i2s_std_config_t tx_std = {};
-    tx_std.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(kSampleRate);
-    // STEREO：左右声道各放同一份样本，MAX98357 采任意声道都相同；
-    // mono 槽位在 TX 上会让功放收到半空的帧 -> 杂音。
-    tx_std.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
-    tx_std.gpio_cfg.mclk = I2S_GPIO_UNUSED;
-    tx_std.gpio_cfg.bclk = kPinBclk;
-    tx_std.gpio_cfg.ws = kPinWs;
-    tx_std.gpio_cfg.dout = kPinDout;
-    tx_std.gpio_cfg.din = I2S_GPIO_UNUSED;
-    tx_std.gpio_cfg.invert_flags.bclk_inv = false;
-    tx_std.gpio_cfg.invert_flags.ws_inv = false;
+    i2s_std_config_t std_cfg = {};
+    std_cfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(kSampleRate);
+    std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
+    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.bclk = kPinBclk;
+    std_cfg.gpio_cfg.ws = kPinWs;
+    std_cfg.gpio_cfg.dout = kPinDout;
+    std_cfg.gpio_cfg.din = kPinDin;
+    std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
+    std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
+    std_cfg.gpio_cfg.invert_flags.ws_inv = false;
 
-    i2s_std_config_t rx_std = {};
-    rx_std.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(kSampleRate);
-    rx_std.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
-    rx_std.gpio_cfg.mclk = I2S_GPIO_UNUSED;
-    rx_std.gpio_cfg.bclk = kPinBclk;
-    rx_std.gpio_cfg.ws = kPinWs;
-    rx_std.gpio_cfg.dout = I2S_GPIO_UNUSED;
-    rx_std.gpio_cfg.din = kPinDin;
-    rx_std.gpio_cfg.invert_flags.bclk_inv = false;
-    rx_std.gpio_cfg.invert_flags.ws_inv = false;
-
-    err = i2s_channel_init_std_mode(s_tx, &tx_std);
-    if (err == ESP_OK) err = i2s_channel_init_std_mode(s_rx, &rx_std);
+    // 全双工要求 TX/RX 配置完全一致；TXD 用 (int16 sample << 16) 放入 32-bit 槽。
+    err = i2s_channel_init_std_mode(s_tx, &std_cfg);
+    if (err == ESP_OK) err = i2s_channel_init_std_mode(s_rx, &std_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "i2s_channel_init_std_mode failed: %s", esp_err_to_name(err));
         if (s_tx) { i2s_del_channel(s_tx); s_tx = nullptr; }
         if (s_rx) { i2s_del_channel(s_rx); s_rx = nullptr; }
         return err;
     }
-    ESP_LOGI(TAG, "I2S TX(I2S0 bclk=%d ws=%d dout=%d, stereo) + RX(I2S1 din=%d, mono) @%d Hz",
+    ESP_LOGI(TAG, "I2S full-duplex I2S0: bclk=%d ws=%d dout=%d din=%d, 32-bit stereo 64BCLK/frame @%d Hz",
              (int)kPinBclk, (int)kPinWs, (int)kPinDout, (int)kPinDin, kSampleRate);
     return ESP_OK;
 }
@@ -201,11 +188,11 @@ esp_err_t record_audio(size_t *out_bytes)
 {
     *out_bytes = 0;
 
-    // TX is the duplex master: it must run to generate BCLK/WS for the RX
-    // slave. It only clocks out silence while we record.
+    // 全双工：TX 是时钟 master，必须 enable 才会产生 BCLK/WS（RX 才能收数据）；
+    // 同时往 TX 写 0（静音），既给 DMA 喂数据，也避免录音时喇叭出杂音。
     esp_err_t err = i2s_channel_enable(s_tx);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "enable tx clock failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "enable tx (clock master) failed: %s", esp_err_to_name(err));
         return err;
     }
     err = i2s_channel_enable(s_rx);
@@ -215,7 +202,13 @@ esp_err_t record_audio(size_t *out_bytes)
         return err;
     }
 
-    uint8_t chunk[1024];
+    // I2S 配成 32-bit 立体声：每帧 8 字节 = 左 32-bit + 右 32-bit，16k 帧/秒。
+    // INMP441 的 24-bit 有效数据左对齐在 32-bit 槽里，取左声道 >>16 得到 16-bit 样本
+    // （L/R 接 GND 时数据在左声道）。
+    constexpr size_t kFramesPerRead = 128;   // 128 帧 = 1024 字节 = 一个 DMA 描述符
+    int32_t raw[kFramesPerRead * 2];
+    int16_t out[kFramesPerRead];
+    static const int32_t silence[kFramesPerRead * 2] = {0};
     size_t total = 0;
     int64_t start_us = esp_timer_get_time();
     err = ESP_OK;
@@ -227,23 +220,33 @@ esp_err_t record_audio(size_t *out_bytes)
             break;
         }
         size_t got = 0;
-        esp_err_t r = i2s_channel_read(s_rx, chunk, sizeof(chunk), &got, 50);
+        esp_err_t r = i2s_channel_read(s_rx, raw, sizeof(raw), &got, 50);
         if (r != ESP_OK && r != ESP_ERR_TIMEOUT) {
             ESP_LOGE(TAG, "i2s read failed: %s", esp_err_to_name(r));
             err = r;
             break;
         }
-        // A timeout can still return a partial chunk (the driver copies whole
-        // DMA buffers before it gives up), so keep whatever arrived.
-        if (got == 0) {
+        // 给 TX 喂静音帧，维持 DMA 时钟输出（阻塞时间不会超过缓冲深度）。
+        size_t written = 0;
+        if (i2s_channel_write(s_tx, silence, sizeof(silence), &written, 1000) != ESP_OK) {
+            err = ESP_FAIL;
+            break;
+        }
+        if (got < 8) {
             continue;
         }
-        if (total + got > s_record_cap) {
-            got = s_record_cap - total;
+        size_t frames = got / 8;
+        if (frames > kFramesPerRead) frames = kFramesPerRead;
+        for (size_t i = 0; i < frames; i++) {
+            out[i] = static_cast<int16_t>(raw[i * 2] >> 16);  // 左声道，32-bit 槽 -> 16-bit
         }
-        if (got > 0) {
-            memcpy(s_record_buf + total, chunk, got);
-            total += got;
+        size_t bytes = frames * 2;
+        if (total + bytes > s_record_cap) {
+            bytes = s_record_cap - total;
+        }
+        if (bytes > 0) {
+            memcpy(s_record_buf + total, out, bytes);
+            total += bytes;
         }
         if (total >= s_record_cap) {
             ESP_LOGI(TAG, "record buffer full");
@@ -255,11 +258,28 @@ esp_err_t record_audio(size_t *out_bytes)
     i2s_channel_disable(s_tx);
 
     uint32_t elapsed_ms = static_cast<uint32_t>((esp_timer_get_time() - start_us) / 1000);
-    ESP_LOGI(TAG, "recorded %u bytes in %u ms", static_cast<unsigned>(total),
-             static_cast<unsigned>(elapsed_ms));
+    // 统计，直接判断麦克风是否真的有信号：全 0 = 没有输出；min/max 很窄 = 没有声音。
+    int32_t mn = 32767, mx = -32768;
+    int64_t sum_abs = 0;
+    size_t nonzero = 0;
+    const int16_t *s16 = reinterpret_cast<const int16_t *>(s_record_buf);
+    size_t n = total / 2;
+    for (size_t i = 0; i < n; i++) {
+        int16_t v = s16[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        if (v != 0) nonzero++;
+        sum_abs += (v < 0 ? -v : v);
+    }
+    ESP_LOGI(TAG, "recorded %u bytes (%u samples, %u ms): min=%ld max=%ld mean|x|=%ld nonzero=%u/%u",
+             static_cast<unsigned>(total), static_cast<unsigned>(n), static_cast<unsigned>(elapsed_ms),
+             (long)(n ? mn : 0), (long)(n ? mx : 0), (long)(n ? sum_abs / (int64_t)n : 0),
+             static_cast<unsigned>(nonzero), static_cast<unsigned>(n));
     *out_bytes = total;
     return err;
 }
+
+
 
 // ---------------------------------------------------------------------------
 // WAV / multipart
@@ -592,20 +612,22 @@ esp_err_t play_pcm(const uint8_t *data, size_t len)
 }
 
 
-// 把单声道 16-bit PCM 扩成 TX 需要的 LRLR 立体声帧再写。
+// 把单声道 16-bit PCM 扩成 TX 需要的 32-bit 立体声帧再写：
+// 每帧 L=int32(sample<<16) / R=同值，MAX98357 取任意声道都能听到。
 esp_err_t tx_write_mono_as_stereo(const int16_t *src, size_t mono_samples)
 {
     size_t off = 0;
-    int16_t out[512];
+    int32_t out[512];  // 256 帧 × 2
     while (off < mono_samples) {
         size_t n = mono_samples - off;
         if (n > 256) n = 256;
         for (size_t i = 0; i < n; i++) {
-            out[i * 2] = src[off + i];
-            out[i * 2 + 1] = src[off + i];
+            int32_t v = static_cast<int32_t>(src[off + i]) << 16;  // 16-bit 左对齐到 32-bit 槽
+            out[i * 2] = v;
+            out[i * 2 + 1] = v;
         }
         size_t written = 0;
-        esp_err_t err = i2s_channel_write(s_tx, out, n * 2 * sizeof(int16_t), &written, 1000);
+        esp_err_t err = i2s_channel_write(s_tx, out, n * 2 * sizeof(int32_t), &written, 1000);
         if (err != ESP_OK) return err;
         off += n;
     }
@@ -624,7 +646,7 @@ esp_err_t play_beep()
     for (int i = 0; i < 480; i++) {
         buf[i] = sine16[i & 15];
     }
-    static const uint8_t gap[1280 * 2] = {0};  // 80 ms of silence
+    static const int16_t gap[1280] = {0};  // 80 ms of silence (16 kHz mono 16-bit)
 
     esp_err_t err = i2s_channel_enable(s_tx);
     if (err != ESP_OK) {
@@ -634,19 +656,16 @@ esp_err_t play_beep()
 
     for (int beep = 0; beep < 3 && err == ESP_OK; beep++) {
         for (int k = 0; k < 4 && err == ESP_OK; k++) {  // 4 x 30 ms = 120 ms
-            size_t written = 0;
-            err = i2s_channel_write(s_tx, buf, sizeof(buf), &written, 1000);
+            err = tx_write_mono_as_stereo(buf, 480);
         }
         if (beep < 2 && err == ESP_OK) {
-            size_t written = 0;
-            err = i2s_channel_write(s_tx, gap, sizeof(gap), &written, 1000);
+            err = tx_write_mono_as_stereo(gap, 1280);
         }
     }
 
     if (err == ESP_OK) {
-        static const uint8_t silence[1024] = {0};
-        size_t written = 0;
-        i2s_channel_write(s_tx, silence, sizeof(silence), &written, 1000);
+        static const int16_t silence[512] = {0};
+        tx_write_mono_as_stereo(silence, 512);
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 
@@ -764,43 +783,31 @@ void handle_beep()
 }
 
 
-void handle_record_only()
+
+void handle_reminder_audio()
 {
-    size_t bytes = 0;
-    esp_err_t err = record_audio(&bytes);
+    char full[768] = {};
+    esp_err_t err = build_audio_url(s_remind_url, full, sizeof(full));
     if (err != ESP_OK) {
-        fail(err, "record");
+        fail(err, "reminder audio_url");
         return;
     }
-    // 统计：判断麦克风是否真的拾到了声音（全 0 / 全相同 = 没信号）
-    const int16_t *s16 = reinterpret_cast<const int16_t *>(s_record_buf);
-    size_t n = bytes / 2;
-    int32_t min = 32767, max = -32768;
-    int64_t sum_abs = 0;
-    for (size_t i = 0; i < n; i++) {
-        int32_t v = s16[i];
-        if (v < min) min = v;
-        if (v > max) max = v;
-        sum_abs += (v < 0 ? -v : v);
+    uint8_t *pcm = nullptr;
+    size_t pcm_len = 0;
+    ESP_LOGI(TAG, "reminder: downloading %s", full);
+    err = download_audio(full, &pcm, &pcm_len);
+    if (err != ESP_OK) {
+        fail(err, "reminder download");
+        return;
     }
-    int32_t mean = n ? static_cast<int32_t>(sum_abs / static_cast<int64_t>(n)) : 0;
-    ESP_LOGI(TAG, "MIC TEST: %u bytes, min=%ld max=%ld mean|x|=%ld%s",
-             static_cast<unsigned>(bytes), (long)min, (long)max, (long)mean,
-             (max - min <= 1) ? "  <-- flat/constant, mic not outputting signal" : "");
-    // 把前 2 秒波形粗略打成 1 秒一行的 RMS，方便判断
-    for (size_t sec = 0; sec * kSampleRate * 2 < bytes && sec < 3; sec++) {
-        size_t start = sec * kSampleRate;
-        size_t end = start + kSampleRate;
-        if (end > n) end = n;
-        int64_t acc = 0;
-        for (size_t i = start; i < end; i++) {
-            int32_t v = s16[i];
-            acc += (v * v);
-        }
-        ESP_LOGI(TAG, "MIC TEST sec%u rms=%ld", static_cast<unsigned>(sec),
-                 (long)(end > start ? sqrt((double)acc / (end - start)) : 0));
+    err = play_pcm(pcm, pcm_len);
+    heap_caps_free(pcm);
+    if (err != ESP_OK) {
+        fail(err, "reminder playback");
+        return;
     }
     set_state(kIdle);
+    ESP_LOGI(TAG, "reminder played (%u bytes)", (unsigned)pcm_len);
 }
 
 void voice_task(void *arg)
@@ -813,8 +820,8 @@ void voice_task(void *arg)
         }
         if (evt == kEventTouch) {
             handle_touch();
-        } else if (evt == kEventRecordOnly) {
-            handle_record_only();
+        } else if (evt == kEventRemind) {
+            handle_reminder_audio();
         } else {
             handle_beep();
         }
@@ -983,7 +990,6 @@ void voice_assistant_play_tone(int freq_hz, int duration_ms)
     if (duration_ms <= 0) duration_ms = 500;
     const int period = kSampleRate / freq_hz;  // 每周期采样数
     int16_t buf[512];
-    size_t written = 0;
     esp_err_t err = i2s_channel_enable(s_tx);
     if (err != ESP_OK) {
         s_state.store(kIdle, std::memory_order_release);
@@ -1002,7 +1008,7 @@ void voice_assistant_play_tone(int freq_hz, int duration_ms)
     }
     int16_t silence[256] = {0};
     tx_write_mono_as_stereo(silence, 256);
-    vTaskDelay(pdMS_TO_TICKS(80));
+    vTaskDelay(pdMS_TO_TICKS(200));
     i2s_channel_disable(s_tx);
     s_state.store(kIdle, std::memory_order_release);
 }
@@ -1011,60 +1017,102 @@ void voice_assistant_loopback_test(int duration_ms)
 {
     if (!s_inited.load(std::memory_order_acquire)) return;
     if (duration_ms <= 0) duration_ms = 3000;
-    size_t bytes = static_cast<size_t>(kSampleRate) * 2 * (duration_ms / 1000);
-    if (bytes > s_record_cap) bytes = s_record_cap;
+    if (duration_ms > 15000) duration_ms = 15000;
+    size_t want_bytes = static_cast<size_t>(kBytesPerSecond) * (duration_ms / 1000);
+    if (want_bytes > s_record_cap) want_bytes = s_record_cap;
     int expected = kIdle;
     if (!s_state.compare_exchange_strong(expected, kListening)) return;
-    size_t got = 0, written = 0;
-    esp_err_t err = i2s_channel_enable(s_tx);
-    if (err == ESP_OK) {
-        err = i2s_channel_enable(s_rx);
-        if (err == ESP_OK) {
-            const int64_t end = esp_timer_get_time() + (int64_t)duration_ms * 1000;
-            while (got < bytes && esp_timer_get_time() < end) {
-                size_t want = bytes - got;
-                if (want > 1024) want = 1024;
-                size_t n = 0;
-                if (i2s_channel_read(s_rx, s_record_buf + got, want, &n, 500) != ESP_OK) break;
-                got += n;
-            }
-            i2s_channel_disable(s_rx);
-        }
-    }
-    if (got > 0) {
-        ESP_LOGI(TAG, "loopback: recorded %u bytes, playing back", (unsigned)got);
-        size_t off = 0;
-        while (off + 2 <= got) {
-            size_t chunk = got - off;
-            if (chunk > 1024) chunk = 1024;
-            chunk &= ~static_cast<size_t>(1);
-            if (tx_write_mono_as_stereo(reinterpret_cast<const int16_t *>(s_record_buf + off), chunk / 2) != ESP_OK) break;
-            off += chunk;
-        }
-    } else {
-        ESP_LOGE(TAG, "loopback: recorded 0 bytes (mic not wired?)");
-    }
-    i2s_channel_disable(s_tx);
-    s_state.store(kIdle, std::memory_order_release);
-}
 
-void voice_assistant_record_start(int max_ms)
-{
-    if (!s_inited.load(std::memory_order_acquire)) return;
-    if (max_ms <= 0 || max_ms > 15000) max_ms = 5000;
-    s_stop_requested.store(false, std::memory_order_release);
-    s_record_max_ms = static_cast<uint32_t>(max_ms);
-    int expected = kIdle;
-    if (!s_state.compare_exchange_strong(expected, kListening)) return;
-    VoiceEvent evt = kEventRecordOnly;
-    if (xQueueSend(s_evt_queue, &evt, 0) != pdTRUE) {
+    // 全双工：TX+RX 一起 enable（TX 是时钟 master），读 32-bit 立体声帧取左声道 -> 16-bit mono。
+    constexpr size_t kFramesPerRead = 128;
+    int32_t raw[kFramesPerRead * 2];
+    int16_t out[kFramesPerRead];
+    static const int32_t silence[kFramesPerRead * 2] = {0};
+    size_t total = 0;
+    esp_err_t err = i2s_channel_enable(s_tx);
+    if (err == ESP_OK) err = i2s_channel_enable(s_rx);
+    if (err == ESP_OK) {
+        const int64_t end = esp_timer_get_time() + (int64_t)duration_ms * 1000;
+        while (total < want_bytes && esp_timer_get_time() < end) {
+            size_t got = 0;
+            if (i2s_channel_read(s_rx, raw, sizeof(raw), &got, 200) != ESP_OK) got = 0;
+            size_t written = 0;
+            i2s_channel_write(s_tx, silence, sizeof(silence), &written, 1000);
+            if (got < 8) continue;
+            size_t frames = got / 8;
+            if (frames > kFramesPerRead) frames = kFramesPerRead;
+            for (size_t i = 0; i < frames; i++) out[i] = static_cast<int16_t>(raw[i * 2] >> 16);
+            size_t bytes = frames * 2;
+            if (total + bytes > want_bytes) bytes = want_bytes - total;
+            memcpy(s_record_buf + total, out, bytes);
+            total += bytes;
+        }
+        i2s_channel_disable(s_rx);
+        i2s_channel_disable(s_tx);
+    } else {
+        ESP_LOGE(TAG, "loopback: enable failed: %s", esp_err_to_name(err));
+        if (s_rx) i2s_channel_disable(s_rx);
+        if (s_tx) i2s_channel_disable(s_tx);
         s_state.store(kIdle, std::memory_order_release);
         return;
     }
-    ESP_LOGI(TAG, "MIC TEST: recording up to %d ms - speak now", max_ms);
+    // 统计
+    int32_t mn = 32767, mx = -32768; int64_t sum_abs = 0; size_t nonzero = 0;
+    const int16_t *s16 = reinterpret_cast<const int16_t *>(s_record_buf);
+    size_t n = total / 2;
+    for (size_t i = 0; i < n; i++) {
+        int16_t v = s16[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        if (v != 0) nonzero++;
+        sum_abs += (v < 0 ? -v : v);
+    }
+    ESP_LOGI(TAG, "loopback: recorded %u bytes (%u samples): min=%ld max=%ld mean|x|=%ld nonzero=%u",
+             (unsigned)total, (unsigned)n, (long)(n ? mn : 0), (long)(n ? mx : 0),
+             (long)(n ? sum_abs / (int64_t)n : 0), (unsigned)nonzero);
+    if (total >= 2) {
+        // 录音结束后（RX/TX 都已 disable），再单独开启 TX 播放，避免同时在录。
+        size_t off = 0;
+        esp_err_t perr = i2s_channel_enable(s_tx);
+        while (perr == ESP_OK && off + 2 <= total) {
+            size_t chunk = total - off;
+            if (chunk > 1024) chunk = 1024;
+            chunk &= ~static_cast<size_t>(1);
+            perr = tx_write_mono_as_stereo(reinterpret_cast<const int16_t *>(s_record_buf + off), chunk / 2);
+            off += chunk;
+        }
+        int16_t zeros[256] = {0};
+        if (perr == ESP_OK) tx_write_mono_as_stereo(zeros, 256);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        i2s_channel_disable(s_tx);
+    } else {
+        ESP_LOGE(TAG, "loopback: recorded 0 bytes (mic not wired?)");
+    }
+    s_state.store(kIdle, std::memory_order_release);
 }
 
-void voice_assistant_record_stop()
+void voice_assistant_play_reminder(const char *audio_url)
 {
-    s_stop_requested.store(true, std::memory_order_release);
+    if (!s_inited.load(std::memory_order_acquire)) {
+        ESP_LOGW(TAG, "reminder: voice not initialized");
+        return;
+    }
+    if (!audio_url || audio_url[0] == ' ') return;
+    if (strlen(audio_url) >= sizeof(s_remind_url)) {
+        ESP_LOGE(TAG, "reminder: audio_url too long");
+        return;
+    }
+    int expected = kIdle;
+    if (!s_state.compare_exchange_strong(expected, kSpeaking)) {
+        ESP_LOGW(TAG, "reminder ignored: busy in state %s", state_name(expected));
+        return;
+    }
+    snprintf(s_remind_url, sizeof(s_remind_url), "%s", audio_url);
+    VoiceEvent evt = kEventRemind;
+    if (xQueueSend(s_evt_queue, &evt, 0) != pdTRUE) {
+        s_state.store(kIdle, std::memory_order_release);
+        ESP_LOGE(TAG, "reminder: event queue full");
+        return;
+    }
+    ESP_LOGI(TAG, "reminder: queued %s", s_remind_url);
 }

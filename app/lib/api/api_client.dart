@@ -418,10 +418,7 @@ class ApiClient {
   ///
   /// 只入队，命令由设备轮询执行；真实开合状态要等 `GET /api/dashboard` 的
   /// `servo_states` 更新（App 不本地假装已打开）。成功返回 command_id。
-  Future<int> commandServo({
-    required int slot,
-    required String action,
-  }) async {
+  Future<int> commandServo({required int slot, required String action}) async {
     if (slot < 1 || slot > 3) {
       throw ApiException('开合药仓失败：仓位编号只能是 1（左仓）、2（中仓）、3（右仓）。');
     }
@@ -479,6 +476,7 @@ class ApiClient {
     required String spec,
     required String usage,
     required List<String> times,
+    int slot = 1,
     bool active = true,
   }) async {
     final data = await _send(
@@ -490,6 +488,7 @@ class ApiClient {
           'spec': spec,
           'usage': usage,
           'times': times,
+          'slot': slot,
           'active': active,
           'user_id': _userId,
         }),
@@ -567,6 +566,59 @@ class ApiClient {
     return Medicine.fromJson(Map<String, dynamic>.from(item));
   }
 
+  /// PATCH /api/medicines/{id}：完整编辑药品（名称/规格/用法/多时间/仓位/启用状态）。
+  /// 成功后返回更新后的药品；后端会校验 times 并过滤重复时间。
+  Future<Medicine> updateMedicine(
+    int id, {
+    required String name,
+    required String spec,
+    required String usage,
+    required List<String> times,
+    required int slot,
+    bool? active,
+  }) async {
+    final Map<String, dynamic> body = <String, dynamic>{
+      'name': name,
+      'spec': spec,
+      'usage': usage,
+      'times': times,
+      'slot': slot,
+      'user_id': _userId,
+    };
+    if (active != null) body['active'] = active;
+    final data = await _send(
+      () => _client.patch(
+        _uri('/api/medicines/$id'),
+        headers: _jsonHeaders,
+        body: jsonEncode(body),
+      ),
+      action: '保存药品修改',
+    );
+    final item = data['item'];
+    if (item is! Map) {
+      throw ApiException('保存药品修改失败：网关响应缺少 item。');
+    }
+    return Medicine.fromJson(Map<String, dynamic>.from(item));
+  }
+
+  /// PUT /api/slot_names：整体保存 1/2/3 三个仓位名称（首页“仓位管理”用）。
+  Future<Map<int, String>> updateSlotNames(Map<int, String> names) async {
+    final data = await _send(
+      () => _client.put(
+        _uri('/api/slot_names'),
+        headers: _jsonHeaders,
+        body: jsonEncode(<String, dynamic>{
+          'items': <Map<String, dynamic>>[
+            for (final int slot in <int>[1, 2, 3])
+              <String, dynamic>{'slot': slot, 'name': names[slot] ?? ''},
+          ],
+        }),
+      ),
+      action: '保存仓位名称',
+    );
+    return parseSlotNames(data['items']);
+  }
+
   // ---------------------------------------------------------------------------
   // 4. 提醒（TTS）
   // ---------------------------------------------------------------------------
@@ -595,6 +647,30 @@ class ApiClient {
       audioUrl: (data['audio_url'] ?? '').toString(),
       medicineName: medicineName,
     );
+  }
+
+  /// POST /api/reminders/ack：确认（关闭）一条到点自动提醒。
+  ///
+  /// 请求体按契约只有 `{"id": 提醒id}`；只关闭提醒，**不会写入 taken 记录**，
+  /// 已服用仍需用户通过“标记已服用”调用 POST /api/events（type=taken）。
+  Future<void> ackReminder(int id) async {
+    if (id <= 0) {
+      throw ApiException('确认提醒失败：提醒 id 无效（$id）。');
+    }
+    final data = await _send(
+      () => _client.post(
+        _uri('/api/reminders/ack'),
+        headers: _jsonHeaders,
+        body: jsonEncode(<String, dynamic>{'id': id}),
+      ),
+      action: '确认提醒',
+    );
+    if (data['ok'] != true) {
+      throw ApiException(
+        '确认提醒失败：网关未确认提醒已关闭（ok 不是 true）。',
+        raw: jsonEncode(data),
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------

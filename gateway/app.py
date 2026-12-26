@@ -13,7 +13,8 @@
   GET /api/device/command 下发，POST/GET /api/device/servo_state 上报/查询舵机状态
 - 按键确认已服用（单用户）：POST /api/device/confirm_taken，request_id 幂等，来自到点提醒时自动 ack
 - DHT11 环境：POST/GET /api/device/environment，超阈值只在状态迁移时写 environment_alerts
-- 语音入口：POST /api/device/voice_ask（ASR → chat → PCM TTS），PCM 给 ESP32 MAX98357 直接 I2S 播放
+- 语音入口：POST /api/device/voice_ask（ASR → chat → PCM TTS），PCM 给 ESP32 MAX98357 直接 I2S 播放；
+  聊天记录带 source（/api/chat 手机文字=text，voice_ask 板载语音=voice）
 - 静态 Web：web/index.html 存在时 GET / 返回它；/api/* 始终优先
 - 错误统一为 {"ok": false, "error": "..."}；任何 TokenHub 失败都不会以未捕获异常抛给 App
 
@@ -22,11 +23,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json  # (also imported indirectly elsewhere? add if not)
 import logging
 import math
 import os
 import re
 import struct
+import threading
+import time
 import unicodedata
 import uuid
 import zlib
@@ -37,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -47,6 +52,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import db
 import mock_device
 import scheduler
+import voice_fastpath
 from tokenhub import TokenHubClient, TokenHubConfig, env_bool, load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -177,7 +183,10 @@ class Config:
     mock_poll_seconds: float = 0.5    # mock 循环轮询间隔（契约 0.5s；测试可调小）
     seed_demo: bool = True            # SEED_DEMO
     save_uploads: bool = False        # SAVE_UPLOADS（调试用，保存识药/ASR 上传原件）
+    confirm_snapshot_enabled: bool = True   # CONFIRM_SNAPSHOT：按确认按钮时抓板载摄像头几帧
+    missed_grace_seconds: float = 600.0     # MISSED_GRACE_SECONDS：到点后多久仍未确认算漏服（<=0 关闭）
     device_id: str = DEVICE_ID_DEFAULT
+    device_user_id: int = DEFAULT_USER_ID   # DEVICE_USER_ID：板子按键确认归属的用药人（默认 1）
     board_url: str = DEFAULT_BOARD_URL  # BOARD_URL：ESP32 板载画面服务地址
     board_rotate: int = BOARD_ROTATE_DEG  # BOARD_ROTATE：顺时针旋转角度（0/90/180/270）
     scheduler_enabled: bool = True    # SCHEDULER_ENABLED，默认 1（自动到点提醒）
@@ -188,6 +197,9 @@ class Config:
     env_temp_max_c: float = 30.0
     env_humidity_min_pct: float = 20.0
     env_humidity_max_pct: float = 70.0
+    env_voice_alert_enabled: bool = True  # ENV_VOICE_ALERT：越界时通过功放语音播报环境异常
+    servo_voice_enabled: bool = True  # SERVO_VOICE：舵机开/关（以及开盖）时通过功放语音播报
+    servo_auto_enabled: bool = True  # SERVO_AUTO：到点自动打开药品所在药仓、按确认按钮自动关闭
     tokenhub: TokenHubConfig = field(default_factory=TokenHubConfig)
 
     def __post_init__(self) -> None:
@@ -213,6 +225,8 @@ class Config:
         self.env_temp_max_c = _to_float(self.env_temp_max_c, 30.0)
         self.env_humidity_min_pct = _to_float(self.env_humidity_min_pct, 20.0)
         self.env_humidity_max_pct = _to_float(self.env_humidity_max_pct, 70.0)
+        self.missed_grace_seconds = max(0.0, _to_float(self.missed_grace_seconds, 600.0))
+        self.device_user_id = max(1, int(_to_float(self.device_user_id, DEFAULT_USER_ID)))
         # 上下限写反了就对调：宁可跑起来给出合理判断，也不要让每个读数都报警。
         if self.env_temp_min_c > self.env_temp_max_c:
             self.env_temp_min_c, self.env_temp_max_c = self.env_temp_max_c, self.env_temp_min_c
@@ -248,7 +262,10 @@ class Config:
             mock_open_seconds=_env_float("MOCK_OPEN_SECONDS", 4.0),
             seed_demo=env_bool("SEED_DEMO", True),
             save_uploads=env_bool("SAVE_UPLOADS", False),
+            confirm_snapshot_enabled=env_bool("CONFIRM_SNAPSHOT", True),
+            missed_grace_seconds=_env_float("MISSED_GRACE_SECONDS", 600.0),
             device_id=(os.environ.get("DEVICE_ID") or DEVICE_ID_DEFAULT).strip() or DEVICE_ID_DEFAULT,
+            device_user_id=int(_env_float("DEVICE_USER_ID", DEFAULT_USER_ID)),
             board_url=normalize_board_url(os.environ.get("BOARD_URL")),
             board_rotate=normalize_board_rotate(os.environ.get("BOARD_ROTATE")),
             scheduler_enabled=env_bool("SCHEDULER_ENABLED", True),
@@ -257,6 +274,9 @@ class Config:
             env_temp_max_c=_env_float("ENV_TEMP_MAX_C", 30.0),
             env_humidity_min_pct=_env_float("ENV_HUMIDITY_MIN_PCT", 20.0),
             env_humidity_max_pct=_env_float("ENV_HUMIDITY_MAX_PCT", 70.0),
+            env_voice_alert_enabled=env_bool("ENV_VOICE_ALERT", True),
+            servo_voice_enabled=env_bool("SERVO_VOICE", True),
+            servo_auto_enabled=env_bool("SERVO_AUTO", True),
             tokenhub=TokenHubConfig.from_env(mock=tokenhub_mock),
         )
         for key, value in overrides.items():
@@ -322,6 +342,58 @@ def normalize_tts_text(text: str) -> str:
     """规整 TTS 文本（空白折叠）并按 100 字符截断；返回可直接合成的文本。"""
     compact = re.sub(r"\s+", " ", str(text or "")).strip()
     return compact[:TTS_MAX_CHARS]
+
+
+def build_environment_voice_text(
+    temp_c: float,
+    humidity_pct: float,
+    *,
+    temp_min_c: float,
+    temp_max_c: float,
+    humidity_min_pct: float,
+    humidity_max_pct: float,
+) -> str:
+    """环境越界时的口语化播报文案；全部正常时返回空串。
+
+    例：温度 35℃、上限 30℃ → 「环境异常：温度偏高，当前35摄氏度，超过上限30摄氏度。请检查药盒环境。」
+    文案只用常见中文单位，避免 TTS 把 ℃ / > 读错。
+    """
+    parts: list[str] = []
+    if temp_c < temp_min_c:
+        parts.append(f"温度偏低，当前{temp_c:g}摄氏度，低于下限{temp_min_c:g}摄氏度")
+    elif temp_c > temp_max_c:
+        parts.append(f"温度偏高，当前{temp_c:g}摄氏度，超过上限{temp_max_c:g}摄氏度")
+    if humidity_pct < humidity_min_pct:
+        parts.append(f"湿度偏低，当前湿度{humidity_pct:g}%，低于下限{humidity_min_pct:g}%")
+    elif humidity_pct > humidity_max_pct:
+        parts.append(f"湿度偏高，当前湿度{humidity_pct:g}%，超过上限{humidity_max_pct:g}%")
+    if not parts:
+        return ""
+    return normalize_tts_text("环境异常：" + "；".join(parts) + "。请检查药盒环境。")
+
+
+_SERVO_SLOT_SPOKEN = {1: "左仓", 2: "中仓", 3: "右仓"}
+
+
+def build_servo_voice_text(
+    slot: int,
+    action: str,
+    slot_names: Optional[dict[int, str]] = None,
+) -> str:
+    """舵机操作的口语化播报文案；非法 slot/action 返回空串。
+
+    例：slot=1, action=open → 「左仓已打开。」；slot=3, action=close → 「右仓已关闭。」
+    传入 slot_names 时优先用用户自定义的仓位名称（左/中/右只是默认名）。
+    """
+    name = _SERVO_SLOT_SPOKEN.get(int(slot)) if isinstance(slot, int) and not isinstance(slot, bool) else None
+    if name is not None and isinstance(slot_names, dict):
+        custom = str(slot_names.get(int(slot)) or "").strip()
+        if custom:
+            name = custom
+    act = (action or "").strip().lower() if isinstance(action, str) else ""
+    if name is None or act not in ("open", "close"):
+        return ""
+    return f"{name}已{'打开' if act == 'open' else '关闭'}。"
 
 
 def validate_times(times: Optional[list[str]]) -> list[str]:
@@ -423,6 +495,7 @@ def rgb565be_to_png(raw: bytes, width: int = CAMERA_WIDTH, height: int = CAMERA_
 # ---------------------------------------------------------------------------
 class MedicineIn(BaseModel):
     user_id: Optional[int] = None
+    slot: Optional[int] = 1
     name: str = ""
     spec: Optional[str] = ""
     usage: Optional[str] = ""
@@ -434,11 +507,23 @@ class MedicinePatch(BaseModel):
     """PATCH /api/medicines/{id}：只更新传入的字段。"""
 
     user_id: Optional[int] = None
+    slot: Optional[int] = None
     name: Optional[str] = None
     spec: Optional[str] = None
     usage: Optional[str] = None
     times: Optional[list[str]] = None
     active: Optional[bool] = None
+
+
+class SlotNameItem(BaseModel):
+    slot: int
+    name: str = ""
+
+
+class SlotNamesIn(BaseModel):
+    """PUT /api/slot_names：一次提交 1/2/3 三个仓位的名称。"""
+
+    items: Optional[list[SlotNameItem]] = None
 
 
 class EventIn(BaseModel):
@@ -569,6 +654,64 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 cfg.mock_poll_seconds,
             )
         if cfg.scheduler_enabled:
+            def _enqueue_reminder_speech(reminder: dict) -> None:
+                """到点提醒生成后：先打开该药所在药仓，再生成/下发语音播报（带缓存）。
+
+                播报文案 = 「{药仓名}已打开。该吃药了，{药名}…」（药仓名默认左/中/右仓，
+                可在 App 仓位管理里改名）。SERVO_AUTO=0 时只播报原提醒文案、不开仓。
+                """
+                text = normalize_tts_text(str(reminder.get("text") or ""))
+                speech_text = text
+                if cfg.servo_auto_enabled:
+                    try:
+                        med = db.get_medicine(
+                            cfg.db_path,
+                            int(reminder.get("medicine_id") or 0),
+                            user_id=int(reminder.get("user_id") or DEFAULT_USER_ID),
+                        )
+                        slot = int((med or {}).get("slot") or 1)
+                        if enqueue_slot_servo(
+                            slot,
+                            "open",
+                            reason="auto_reminder_open",
+                            medicine_id=reminder.get("medicine_id"),
+                        ) is not None:
+                            speech_text = f"{slot_display_name(slot)}已打开。{text}"
+                    except Exception:
+                        logger.exception("到点自动开仓失败：reminder_id=%s", reminder.get("id"))
+                audio_url, pcm_error = tts_pcm_cached(speech_text, cfg.tokenhub.tts_voice_id, TTS_PCM_SAMPLE_RATE)
+                if not audio_url:
+                    logger.warning("提醒 PCM 生成失败，跳过板子语音播报：reminder_id=%s err=%s", reminder.get("id"), pcm_error)
+                    return
+                try:
+                    command = db.add_command(
+                        cfg.db_path,
+                        device_id=cfg.device_id,
+                        user_id=int(reminder.get("user_id") or DEFAULT_USER_ID),
+                        cmd="remind",
+                        reason="scheduled_reminder",
+                        medicine_id=reminder.get("medicine_id"),
+                        payload={"reminder_id": reminder.get("id"), "audio_url": audio_url, "text": speech_text},
+                    )
+                    logger.info("提醒语音命令已入队：command_id=%s reminder_id=%s", command.get("id"), reminder.get("id"))
+                except Exception:
+                    logger.exception("提醒语音命令入队失败：reminder_id=%s", reminder.get("id"))
+
+            def _start_missed_speech(event: dict) -> None:
+                """到点未确认被记漏服后：再让喇叭提醒一遍“该吃药了”。"""
+                name = str(event.get("medicine_name") or "").strip().rstrip("。；;，,. ")
+                text = f"该吃药了，{name}。您还没有按时服药。" if name else "该吃药了。您还没有按时服药。"
+                threading.Thread(
+                    target=_enqueue_speech_command,
+                    kwargs={
+                        "text": text,
+                        "reason": "missed_reminder",
+                        "medicine_id": event.get("medicine_id"),
+                    },
+                    name="missed-speech",
+                    daemon=True,
+                ).start()
+
             # 文本规则、TTS、落盘全部复用现有实现；调度器只负责「何时检查」与去重。
             reminder_task = asyncio.create_task(
                 scheduler.run_scheduler_loop(
@@ -578,6 +721,9 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                     text_builder=lambda medicine: normalize_tts_text(build_reminder_text(medicine)),
                     interval_seconds=cfg.scheduler_interval_seconds,
                     now_fn=cfg.scheduler_clock,
+                    on_created=_enqueue_reminder_speech,
+                    missed_grace_seconds=cfg.missed_grace_seconds,
+                    on_missed=_start_missed_speech,
                 ),
                 name="medbox-scheduler-loop",
             )
@@ -754,6 +900,70 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             )
         return int(angle)
 
+    def resolve_medicine_slot(raw: Any, *, default: Optional[int] = None) -> int:
+        """药品仓位必须是 1/2/3；缺省时允许由调用方给默认值。"""
+        if raw is None:
+            if default is not None:
+                return int(default)
+            raise HTTPException(status_code=400, detail="slot 只能是 1 / 2 / 3（左 / 中 / 右）")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw not in SERVO_SLOTS:
+            raise HTTPException(status_code=400, detail="slot 只能是 1 / 2 / 3（左 / 中 / 右）")
+        return int(raw)
+
+    def enqueue_slot_servo(
+        slot: int,
+        action: str,
+        *,
+        reason: str,
+        medicine_id: Optional[int] = None,
+    ) -> Optional[dict]:
+        """到点自动开仓 / 按确认按钮自动关仓：入队一条舵机命令。
+
+        与手动 /api/device/servo 不同：这里不再单独入队“某仓已打开”的语音，
+        因为调用方本来就要播报「该吃药了…」/「已成功服药…」，两条语音同时下发会
+        在板子语音忙时被丢掉。文案已合并进调用方的语音里。
+        """
+        if isinstance(slot, bool):
+            return None
+        try:
+            slot_no = int(slot)
+        except (TypeError, ValueError):
+            return None
+        act = (action or "").strip().lower() if isinstance(action, str) else ""
+        if slot_no not in SERVO_SLOTS or act not in ("open", "close"):
+            return None
+        angle = SERVO_OPEN_DEFAULT_ANGLE if act == "open" else SERVO_CLOSE_DEFAULT_ANGLE
+        command = db.add_command(
+            cfg.db_path,
+            device_id=cfg.device_id,
+            user_id=int(cfg.device_user_id),
+            cmd="servo",
+            reason=reason,
+            medicine_id=medicine_id,
+            payload={"slot": slot_no, "action": act, "angle": int(angle)},
+        )
+        logger.info(
+            "自动舵机命令已入队：command_id=%s reason=%s slot=%s action=%s medicine_id=%s",
+            command.get("id"), reason, slot_no, act, medicine_id,
+        )
+        return command
+
+    def slot_display_name(slot: int) -> str:
+        """药仓显示名：优先用户自定义（GET/PUT /api/slot_names），否则默认 左仓/中仓/右仓。"""
+        try:
+            names = db.get_slot_names(cfg.db_path)
+        except Exception:
+            names = {}
+        return str(names.get(int(slot)) or db.DEFAULT_SLOT_NAMES.get(int(slot)) or f"{slot}号仓")
+
+    def slot_name_items() -> list[dict]:
+        """当前全局仓位名称（固定 1..3 三项；未设置时回落到默认 左/中/右仓）。"""
+        names = db.get_slot_names(cfg.db_path)
+        return [
+            {"slot": slot, "name": names.get(slot) or db.DEFAULT_SLOT_NAMES[slot]}
+            for slot in SERVO_SLOTS
+        ]
+
     def env_thresholds() -> dict:
         return {
             "temp_min_c": float(cfg.env_temp_min_c),
@@ -784,6 +994,77 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             "humidity_pct": reading["humidity_pct"],
             "created_at": reading["created_at"],
         }
+
+    def queue_environment_alert_voice(temp_c: float, humidity_pct: float) -> None:
+        """环境越界时后台生成 PCM 并把播报命令入队（复用 remind 音频通道，板子不必改固件）。"""
+        if not cfg.env_voice_alert_enabled:
+            return
+        text = build_environment_voice_text(
+            temp_c,
+            humidity_pct,
+            temp_min_c=cfg.env_temp_min_c,
+            temp_max_c=cfg.env_temp_max_c,
+            humidity_min_pct=cfg.env_humidity_min_pct,
+            humidity_max_pct=cfg.env_humidity_max_pct,
+        )
+        if not text:
+            return
+
+        def worker() -> None:
+            # 板子收到环境响应后会先本地响三声蜂鸣（约 0.7 秒）；稍等再发语音命令，
+            # 避免语音助手正处在 kSpeaking 状态时把这条播报丢掉。
+            time.sleep(1.2)
+            audio_url, error = tts_pcm_cached(text, cfg.tokenhub.tts_voice_id, TTS_PCM_SAMPLE_RATE)
+            if not audio_url:
+                logger.warning("环境告警语音生成失败：%s", error)
+                return
+            try:
+                command = db.add_command(
+                    cfg.db_path,
+                    device_id=cfg.device_id,
+                    user_id=DEFAULT_USER_ID,
+                    cmd="remind",  # 复用已有的音频播报命令（板子当前固件已支持）
+                    reason="environment_alert",
+                    payload={"audio_url": audio_url, "text": text},
+                )
+                logger.info("环境告警语音已入队：command_id=%s text=%s", command.get("id"), text)
+            except Exception:
+                logger.exception("环境告警语音命令入队失败")
+
+        threading.Thread(target=worker, name="env-alert-voice", daemon=True).start()
+
+    def queue_servo_voice(slot: int, action: str) -> None:
+        """舵机开/关命令入队后：后台生成“{自定义仓位名}已打开/已关闭”语音并下发 remind。
+
+        仓位名来自 GET/PUT /api/slot_names（未设置时用默认 左仓/中仓/右仓）。
+        """
+        if not cfg.servo_voice_enabled:
+            return
+        try:
+            slot_names = db.get_slot_names(cfg.db_path)
+        except Exception:
+            logger.exception("读取仓位名称失败，使用默认名称播报")
+            slot_names = None
+        text = build_servo_voice_text(slot, action, slot_names)
+        if not text:
+            return
+        threading.Thread(
+            target=_enqueue_speech_command,
+            kwargs={"text": text, "reason": f"servo_{action}"},
+            name="servo-voice",
+            daemon=True,
+        ).start()
+
+    def queue_box_open_voice() -> None:
+        """旧版 /api/device/open（开盖，板子会打开三仓）也播报一句。"""
+        if not cfg.servo_voice_enabled:
+            return
+        threading.Thread(
+            target=_enqueue_speech_command,
+            kwargs={"text": "药盒盖已打开。", "reason": "box_open"},
+            name="box-open-voice",
+            daemon=True,
+        ).start()
 
     def user_summary(user_id: int, days: int = 7) -> dict:
         """确定性统计；不调用 LLM、不做诊断。"""
@@ -902,6 +1183,35 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(status_code=500, detail="TTS 音频保存失败，请检查磁盘空间/权限")
         return f"/api/audio/{filename}"
 
+    def tts_pcm_cached(text: str, voice_id: Optional[int], sample_rate: int) -> tuple[Optional[str], Optional[str]]:
+        """按 (voice_id, 采样率, 文本) 缓存 TTS PCM；命中就直接复用，不再调用云端 TTS。
+
+        返回 (audio_url, error)，成功时 error 为 None。缓存文件名保持 tts_*.pcm，可被 /api/audio 直接服务。
+        """
+        digest = hashlib.sha256(f"{voice_id}|{sample_rate}|{text}".encode("utf-8")).hexdigest()[:24]
+        filename = f"tts_cache_{digest}.pcm"
+        path = cfg.audio_dir / filename
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return f"/api/audio/{filename}", None
+        except OSError:
+            pass
+        result = client.tts_pcm(text, voice_id, sample_rate)
+        if not result.get("ok") or not result.get("audio"):
+            return None, "TTS 调用失败：" + str(result.get("error") or "未返回音频")
+        audio = result["audio"]
+        tmp_path = path.with_name(path.name + f".{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            cfg.audio_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_bytes(audio)
+            os.replace(tmp_path, path)
+        except OSError:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            logger.error("TTS PCM 缓存写入失败（%d 字节）", len(audio))
+            return None, "TTS 音频保存失败：请检查磁盘空间/权限"
+        return f"/api/audio/{filename}", None
+
     def read_asr_upload(file: UploadFile) -> tuple[bytes, str]:
         """ASR 入参校验（格式 / 非空 / 3MB）；/api/asr 与 /api/device/voice_ask 共用。"""
         ext = upload_ext(file)
@@ -953,6 +1263,157 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         except ValueError as exc:
             logger.warning("板子画面转换 PNG 失败：%s", exc)
             raise HTTPException(status_code=502, detail="读取板子画面失败：RGB565 帧无法转换为图片")
+
+    # ---- 确认服药时的板载摄像头抓帧（按下按钮前后几帧，存 data/confirm_snapshots）----
+    def _confirm_snapshots_root() -> Path:
+        # 与 uploads_dir 同级的 data/confirm_snapshots（测试里 uploads_dir 已隔离到 tmp）。
+        return (cfg.uploads_dir.parent / "confirm_snapshots").resolve()
+
+    def _event_snapshot_items(event_id: int) -> list[dict]:
+        """某条事件对应的按钮抓拍（按 offset_ms 升序）；没有就返回 []。"""
+        meta_path = _confirm_snapshots_root() / f"event_{int(event_id)}" / "meta.json"
+        if not meta_path.is_file():
+            return []
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        frames: list[dict] = []
+        for frame in meta.get("frames", []) or []:
+            if frame.get("ok") and frame.get("file"):
+                frames.append(
+                    {
+                        "url": f"/api/confirm_snapshots/{int(event_id)}/{frame['file']}",
+                        "offset_ms": frame.get("offset_ms"),
+                    }
+                )
+        return frames
+
+    def _attach_event_snapshots(items: list[dict]) -> list[dict]:
+        """给 events 列表里的 taken 事件挂上 snapshots 数组（其它类型为空数组）。"""
+        for item in items:
+            if item.get("type") == "taken":
+                item["snapshots"] = _event_snapshot_items(int(item.get("id") or 0))
+            else:
+                item["snapshots"] = []
+        return items
+
+    def _start_confirm_snapshots(event_id: int, medicine_name: str = "") -> None:
+        """后台线程抓帧：按下确认按钮后 0ms / +0.5s / +1.0s 各取一帧 PNG 存盘（不阻塞确认接口）。"""
+        if not cfg.confirm_snapshot_enabled:
+            return
+
+        def worker() -> None:
+            out_dir = _confirm_snapshots_root() / f"event_{event_id}"
+            frames: list[dict] = []
+            t0 = time.monotonic()
+            for idx, offset_ms in enumerate((0, 500, 1000)):
+                delay = t0 + offset_ms / 1000.0 - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                fname = f"frame_{idx}_{offset_ms:04d}ms.png"
+                try:
+                    png = board_png()
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / fname).write_bytes(png)
+                    frames.append({"file": fname, "offset_ms": offset_ms, "ok": True})
+                except Exception as exc:  # HTTPException 的 detail 在 str 里；只记简短信息
+                    detail = getattr(exc, "detail", None) or str(exc)
+                    logger.warning("确认按钮抓帧失败：event=%s offset_ms=%s %s", event_id, offset_ms, str(detail)[:120])
+                    frames.append({"offset_ms": offset_ms, "ok": False, "error": str(detail)[:120]})
+                    break  # 板子不可达就不继续，避免刷 3 次错误
+            meta = {
+                "event_id": event_id,
+                "medicine_name": medicine_name,
+                "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "offsets_ms": [0, 500, 1000],
+                "frames": frames,
+            }
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError:
+                logger.warning("确认按钮抓帧 meta 写入失败：event=%s", event_id)
+
+        threading.Thread(target=worker, name=f"confirm-snap-{event_id}", daemon=True).start()
+
+    def _enqueue_speech_command(text: str, *, reason: str, medicine_id: Optional[int] = None) -> None:
+        """生成/复用 PCM 语音并把「让板子喇叭播报」入队（可在后台线程调用）。"""
+        try:
+            audio_url, pcm_error = tts_pcm_cached(text, cfg.tokenhub.tts_voice_id, TTS_PCM_SAMPLE_RATE)
+            if not audio_url:
+                logger.warning("语音命令 PCM 生成失败：reason=%s err=%s", reason, pcm_error)
+                return
+            command = db.add_command(
+                cfg.db_path,
+                device_id=cfg.device_id,
+                user_id=int(cfg.device_user_id),
+                cmd="remind",
+                reason=reason,
+                medicine_id=medicine_id,
+                payload={"audio_url": audio_url, "text": text},
+            )
+            logger.info("语音命令已入队：command_id=%s reason=%s text=%s", command.get("id"), reason, text[:40])
+        except Exception:
+            logger.exception("语音命令入队失败：reason=%s", reason)
+
+    def _start_taken_speech(
+        medicine_name: str,
+        medicine_id: Optional[int],
+        slots: Optional[list[int]] = None,
+    ) -> None:
+        name = (medicine_name or "").strip().rstrip("。；;，,. ")
+        text = f"已成功服药，{name}。" if name else "已成功服药。"
+        if slots and cfg.servo_auto_enabled:
+            names: list[str] = []
+            for slot in slots:
+                label = slot_display_name(int(slot))
+                if label not in names:
+                    names.append(label)
+            text += f"{'、'.join(names)}已关闭。"
+        threading.Thread(
+            target=_enqueue_speech_command,
+            kwargs={"text": text, "reason": "taken_confirmed", "medicine_id": medicine_id},
+            name="taken-speech",
+            daemon=True,
+        ).start()
+
+    @app.get("/api/confirm_snapshots/latest")
+    def confirm_snapshots_latest():
+        """最近几次按下确认按钮时抓到的摄像头帧列表（含文件 URL 与每帧 offset）。"""
+        root = _confirm_snapshots_root()
+        items: list[dict] = []
+        if root.is_dir():
+            dirs = sorted((p for p in root.glob("event_*") if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
+            for d in dirs:
+                meta_path = d / "meta.json"
+                if not meta_path.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                for frame in meta.get("frames", []):
+                    if frame.get("ok") and frame.get("file"):
+                        frame["url"] = f"/api/confirm_snapshots/{meta.get('event_id')}/{frame['file']}"
+                items.append(meta)
+        return {"ok": True, "items": items}
+
+    @app.get("/api/confirm_snapshots/{event_id}/{filename}")
+    def confirm_snapshot_file(event_id: int, filename: str):
+        if not re.match(r"^(frame_[0-9]+_[0-9]+ms\.png|meta\.json)$", filename):
+            raise HTTPException(status_code=404, detail="抓拍文件不存在")
+        root = _confirm_snapshots_root()
+        path = (root / f"event_{event_id}" / filename).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="抓拍文件不存在")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="抓拍文件不存在")
+        if filename.endswith(".json"):
+            return JSONResponse(content=json.loads(path.read_text(encoding="utf-8")))
+        return FileResponse(path, media_type="image/png")
 
     # ---- 1. 健康检查 ---------------------------------------------------------
     @app.get("/api/health")
@@ -1022,6 +1483,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     @app.post("/api/medicines", status_code=201)
     def create_medicine(payload: MedicineIn):
         uid = resolve_user_id(payload.user_id)
+        slot = resolve_medicine_slot(payload.slot, default=1)
         name = (payload.name or "").strip()
         if not name:
             raise HTTPException(status_code=400, detail="药品名称 name 不能为空")
@@ -1036,6 +1498,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             usage=(payload.usage or "").strip(),
             times=times,
             active=bool(payload.active),
+            slot=slot,
         )
         return {"ok": True, "item": item}
 
@@ -1059,6 +1522,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             fields["usage"] = payload.usage.strip()
         if payload.times is not None:
             fields["times"] = validate_times(payload.times)
+        if payload.slot is not None:
+            fields["slot"] = resolve_medicine_slot(payload.slot)
         if payload.active is not None:
             fields["active"] = bool(payload.active)
         if not fields:
@@ -1084,6 +1549,40 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="回收站中没有这个药品")
         return {"ok": True, "item": item}
 
+    @app.get("/api/slot_names")
+    def get_slot_names_route():
+        """全局仓位名称（三仓共用同一套名字；App 首页可编辑）。"""
+        return {"ok": True, "items": slot_name_items()}
+
+    @app.put("/api/slot_names")
+    def update_slot_names_route(payload: SlotNamesIn):
+        """整体保存 1/2/3 三个仓位的名称；开仓播报会使用这里的名称。"""
+        items = payload.items or []
+        mapping: dict[int, str] = {}
+        for item in items:
+            slot = resolve_medicine_slot(item.slot)
+            if slot in mapping:
+                raise HTTPException(status_code=400, detail=f"slot 重复：{slot}")
+            name = (item.name or "").strip()
+            if not name:
+                raise HTTPException(status_code=400, detail=f"仓位 {slot} 的名称不能为空")
+            if len(name) > db.SLOT_NAME_MAX_CHARS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"仓位名称过长（最多 {db.SLOT_NAME_MAX_CHARS} 字）",
+                )
+            mapping[slot] = name
+        if set(mapping) != set(SERVO_SLOTS):
+            raise HTTPException(status_code=400, detail="需要同时提供 1 / 2 / 3 三个仓位的名称")
+        names = db.set_slot_names(cfg.db_path, mapping)
+        return {
+            "ok": True,
+            "items": [
+                {"slot": slot, "name": names.get(slot) or db.DEFAULT_SLOT_NAMES[slot]}
+                for slot in SERVO_SLOTS
+            ],
+        }
+
     @app.get("/api/dashboard")
     def dashboard(user_id: Optional[int] = Query(default=None)):
         uid = resolve_user_id(user_id)
@@ -1098,12 +1597,17 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             "device": current_device(),
             "medicines_count": len(medicines),
             "next": compute_next_dose(medicines),
-            "today_events": db.list_today_events(cfg.db_path, today, user_id=uid),
+            "today_events": _attach_event_snapshots(db.list_today_events(cfg.db_path, today, user_id=uid)),
             "due_reminders": db.list_due_reminders(cfg.db_path, today, user_id=uid),
             "last_face_checkin": db.get_last_face_checkin(cfg.db_path, cfg.device_id),
             "face_checkins": db.list_face_checkins(cfg.db_path, limit=5, device_id=cfg.device_id),
             # 三仓舵机状态（固定 1..3）；旧键一个都不删
             "servo_states": servo_state_items(cfg.device_id),
+            # 仓位名称（App 首页展示/命名；旧客户端忽略即可）
+            "slot_names": slot_name_items(),
+            # 漏服宽限期（秒）：App v1.4.3 用它安排“到点后宽限期仍未确认”的系统自查提醒；
+            # 必须与网关 scheduler 的 missed_grace_seconds 一致，旧客户端忽略即可。
+            "missed_grace_seconds": int(round(cfg.missed_grace_seconds)),
             # 设备还没上报过环境数据时 environment 为 null，避免页面显示假的温湿度；
             # 有数据时同时给扁平字段（web/app.js 读这个）和 latest/thresholds（接口调用方读这个）
             "environment": (
@@ -1207,11 +1711,22 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
 
     # ---- 5b. 语音入口（板子按一下说一句话：ASR → chat → PCM TTS） -----------------
     @app.post("/api/device/voice_ask")
-    def device_voice_ask(file: UploadFile = File(...)):
+    def device_voice_ask(file: UploadFile = File(...), user_id: Optional[str] = Form(default=None)):
         """板子发 WAV → 识别 → 对话 → 合成 PCM，返回可直接下载播放的 .pcm 地址。
 
         失败沿用现有约定：502 + {"ok": false, "error": ..., "raw": ""}（raw 便于人工核对）。
+        user_id 为可选 multipart 文本字段，省略即 1；当前仅支持单用户 user_id=1。
         """
+        if user_id is None:
+            uid = DEFAULT_USER_ID
+        else:
+            try:
+                uid = int(str(user_id).strip())
+            except ValueError:
+                uid = -1
+            if uid != DEFAULT_USER_ID:
+                raise HTTPException(status_code=400, detail="当前仅支持单用户 user_id=1，多用户映射待实现")
+
         data, ext = read_asr_upload(file)
         save_upload_for_debug("voice_ask", ext, data)
 
@@ -1227,23 +1742,30 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         if len(text) > 2000:
             return voice_error(400, "识别文本过长（最多 2000 字）")
 
-        chat_result = client.chat(text)
-        if not chat_result.get("ok"):
-            return voice_error(502, "对话调用失败：" + str(chat_result.get("error") or "未知错误"))
-        reply = str(chat_result.get("reply") or "")
+        # 常用话术快路：命中固定回复时跳过云端 chat（约省 3–4 秒）；未命中照常走 LLM。
+        reply = voice_fastpath.reply_for(text)
+        fast_path_hit = reply is not None
+        if reply is None:
+            chat_result = client.chat(text)
+            if not chat_result.get("ok"):
+                return voice_error(502, "对话调用失败：" + str(chat_result.get("error") or "未知错误"))
+            reply = str(chat_result.get("reply") or "")
 
         # 上板播放的文本同样规整/截断到 100 字，避免一次合成过长卡住板子
         speak_text = normalize_tts_text(reply) or "抱歉，我没有听清，请再说一次。"
-        tts_result = client.tts_pcm(speak_text, cfg.tokenhub.tts_voice_id, TTS_PCM_SAMPLE_RATE)
-        if not tts_result.get("ok") or not tts_result.get("audio"):
-            return voice_error(502, "TTS 调用失败：" + str(tts_result.get("error") or "未返回音频"))
-        audio_url = store_tts_pcm(tts_result["audio"])
+        # TTS PCM 缓存：同(voice_id,采样率,文本)直接复用；配合快路/固定回复可省掉云端 TTS。
+        audio_url, tts_error = tts_pcm_cached(speak_text, cfg.tokenhub.tts_voice_id, TTS_PCM_SAMPLE_RATE)
+        if audio_url is None:
+            return voice_error(502, tts_error or "TTS 调用失败：未返回音频")
+        if fast_path_hit:
+            logger.info("voice_ask 常用话术快路命中（跳过 chat）")
 
         # 与 POST /api/chat 一致：一问一答各存一条聊天记录（只在整条链路成功时保存）
-        db.add_chat_message(cfg.db_path, user_id=DEFAULT_USER_ID, role="user", content=text)
-        db.add_chat_message(cfg.db_path, user_id=DEFAULT_USER_ID, role="assistant", content=reply)
+        db.add_chat_message(cfg.db_path, user_id=uid, role="user", content=text, source="voice")
+        db.add_chat_message(cfg.db_path, user_id=uid, role="assistant", content=reply, source="voice")
         return {
             "ok": True,
+            "user_id": uid,
             "text": text,
             "reply": reply,
             "audio_url": audio_url,
@@ -1274,8 +1796,8 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         if not result.get("ok"):
             raise HTTPException(status_code=502, detail="对话调用失败：" + str(result.get("error") or "未知错误"))
         reply = str(result.get("reply", ""))
-        user_message = db.add_chat_message(cfg.db_path, user_id=uid, role="user", content=message)
-        assistant_message = db.add_chat_message(cfg.db_path, user_id=uid, role="assistant", content=reply)
+        user_message = db.add_chat_message(cfg.db_path, user_id=uid, role="user", content=message, source="text")
+        assistant_message = db.add_chat_message(cfg.db_path, user_id=uid, role="assistant", content=reply, source="text")
         return {
             "ok": True,
             "reply": reply,
@@ -1303,6 +1825,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             reason=reason,
             medicine_id=payload.medicine_id,
         )
+        queue_box_open_voice()
         return {"ok": True, "command_id": command["id"]}
 
     @app.get("/api/device/command")
@@ -1316,6 +1839,15 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         if command.get("cmd") == "servo":
             # 舵机命令额外带 slot/action/angle；旧 open 的响应保持严格不变
             return {"cmd": "servo", "id": command["id"], **servo_command_view(command.get("payload"))}
+        if command.get("cmd") == "remind":
+            # 到点提醒语音：板子据 audio_url 下载 PCM 并用喇叭播报（不含正文，保证响应够短）
+            payload = command.get("payload") if isinstance(command.get("payload"), dict) else {}
+            return {
+                "cmd": "remind",
+                "id": command["id"],
+                "reminder_id": payload.get("reminder_id"),
+                "audio_url": str(payload.get("audio_url") or ""),
+            }
         return {"cmd": command["cmd"], "id": command["id"]}
 
     @app.post("/api/device/servo")
@@ -1335,6 +1867,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             reason=f"servo:{payload.slot}:{action}",
             payload={"slot": int(payload.slot), "action": action, "angle": int(angle)},
         )
+        queue_servo_voice(int(payload.slot), action)
         return {"ok": True, "command_id": command["id"]}
 
     @app.post("/api/device/servo_state")
@@ -1440,9 +1973,14 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         """
         if payload.face_id is not None and int(payload.face_id) != DEFAULT_USER_ID:
             raise HTTPException(status_code=400, detail="当前仅支持单用户 face_id=1，多用户映射待实现")
-        uid = DEFAULT_USER_ID if payload.user_id is None else int(payload.user_id)
-        if uid != DEFAULT_USER_ID:
-            raise HTTPException(status_code=400, detail="当前仅支持单用户 user_id=1，多用户映射待实现")
+        # 板子固件目前固定上报 user_id=1（旧单用户协议）。DEVICE_USER_ID 把板子侧
+        # 的“当前用药人”映射到 App 里实际选中的用药人（例如 2=谭博文），否则按键记录
+        # 会写进 user_id=1，App（user_id=2）永远看不到「已服用」。
+        legacy_uid = DEFAULT_USER_ID if payload.user_id is None else int(payload.user_id)
+        configured_uid = int(cfg.device_user_id)
+        if legacy_uid not in (DEFAULT_USER_ID, configured_uid):
+            raise HTTPException(status_code=400, detail="user_id 不在当前设备映射的用药人范围内")
+        uid = configured_uid if legacy_uid == DEFAULT_USER_ID else legacy_uid
         device_id = resolve_device_id(payload.device_id)
         request_id = (payload.request_id or "").strip() or None
         if request_id is not None and len(request_id) > REQUEST_ID_MAX_LEN:
@@ -1490,6 +2028,49 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
             reminder_id=reminder_id,
             request_id=request_id,
         )
+        if not _duplicate:
+            event_id = int(((response.get("item") or {}).get("id")) or 0)
+            if event_id > 0 and cfg.confirm_snapshot_enabled:
+                _start_confirm_snapshots(event_id, medicine_name)
+            # 按确认按钮成功：关闭该药所在药仓，并让喇叭播报“已成功服药，药名。X仓已关闭。”
+            closed_slots: list[int] = []
+            if cfg.servo_auto_enabled:
+                try:
+                    confirmed_med = db.get_medicine(cfg.db_path, int(medicine_id), user_id=uid)
+                    closed_slots = [int((confirmed_med or {}).get("slot") or 1)]
+                    if reminder_id is None:
+                        # 已经超过宽限期（提醒被记为漏服并 acked）后才按按钮：此时选中的
+                        # “下一份药”不一定就是刚才自动开仓的药。把历史上最后一条舵机命令
+                        # 仍为 open 的药仓也一起关掉，避免刚开的仓一直开着。
+                        latest: dict[int, str] = {}
+                        with db.connection(cfg.db_path) as conn:
+                            rows = conn.execute(
+                                "SELECT payload FROM commands WHERE device_id = ? AND cmd = 'servo' ORDER BY id ASC",
+                                (cfg.device_id,),
+                            ).fetchall()
+                        for row in rows:
+                            payload = json.loads(row["payload"] or "{}") if row["payload"] else {}
+                            try:
+                                slot = int(payload.get("slot"))
+                                action = str(payload.get("action") or "").strip().lower()
+                            except (TypeError, ValueError):
+                                continue
+                            if slot in (1, 2, 3) and action in ("open", "close"):
+                                latest[slot] = action
+                        for slot, action in sorted(latest.items()):
+                            if action == "open" and slot not in closed_slots:
+                                closed_slots.append(slot)
+                    for slot in closed_slots:
+                        enqueue_slot_servo(
+                            slot,
+                            "close",
+                            reason="taken_auto_close",
+                            medicine_id=medicine_id,
+                        )
+                except Exception:
+                    logger.exception("按确认按钮自动关仓失败：medicine_id=%s", medicine_id)
+                    closed_slots = []
+            _start_taken_speech(medicine_name, medicine_id, slots=closed_slots)
         return response
 
     # ---- 7b-3. DHT11 环境（温湿度 + 阈值告警状态迁移） ---------------------------
@@ -1533,6 +2114,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
                 reasons=reasons,
             )
             newly_alert = True
+            queue_environment_alert_voice(temp_c, humidity_pct)
         elif not reasons and was_alerting:
             db.add_environment_alert(
                 cfg.db_path,
@@ -1648,7 +2230,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
     def get_events(limit: int = Query(default=50), user_id: Optional[int] = Query(default=None)):
         uid = resolve_user_id(user_id)
         bounded = max(1, min(int(limit), 500))
-        return {"ok": True, "items": db.list_events(cfg.db_path, bounded, user_id=uid)}
+        return {"ok": True, "items": _attach_event_snapshots(db.list_events(cfg.db_path, bounded, user_id=uid))}
 
     @app.post("/api/events")
     def create_event(payload: EventIn):

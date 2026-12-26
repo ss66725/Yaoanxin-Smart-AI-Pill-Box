@@ -142,4 +142,4 @@
 #endif
 
 // 1 = 触摸录音后直接本地回放（测麦克风+喇叭，不经过网关）；0 = 走 AI 语音链路。
-#define VOICE_LOCAL_LOOPBACK 1
+#define VOICE_LOCAL_LOOPBACK 0

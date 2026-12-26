@@ -296,8 +296,10 @@ def test_confirm_taken_single_user_only(client):
     r = client.post("/api/device/confirm_taken", json={"face_id": 2})
     assert r.status_code == 400
     assert r.json()["error"] == "当前仅支持单用户 face_id=1，多用户映射待实现"
+    # 设备按键的 user_id 只能取“默认 1”或 DEVICE_USER_ID 配置映射到的用药人；
+    # 其它 user_id 仍由接口拒绝，避免板子误写到无关用户。
     r = client.post("/api/device/confirm_taken", json={"user_id": 2})
-    assert r.status_code == 400 and "多用户映射待实现" in r.json()["error"]
+    assert r.status_code == 400 and "设备映射" in r.json()["error"]
     assert taken_events(client) == []
 
 

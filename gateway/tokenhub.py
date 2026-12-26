@@ -32,7 +32,7 @@ VISION_PROMPT = (
 
 CHAT_SYSTEM_PROMPT = (
     "你是「AI 智能药盒」的语音助手。请遵守："
-    "1) 只做吃药提醒、服药记录、药盒使用等简短交流，回答尽量短（不超过 100 字），用中文，不要用 Markdown。"
+    "1) 只做吃药提醒、服药记录、药盒使用等简短交流；回答只用一句口语化中文，不超过 30 字，不要用 Markdown、不要列点。"
     "2) 不做任何疾病诊断，不给出用药剂量、停药、换药或处方建议，不推荐处方药。"
     "3) 涉及具体病情、剂量、药物相互作用或不确定的问题，一律建议咨询医生或药师，必要时提示及时就医。"
     "4) 不要声称能替代医生或药师。"
@@ -343,6 +343,14 @@ class TokenHubClient:
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(HTTP_TIMEOUT_SECONDS, connect=HTTP_CONNECT_TIMEOUT_SECONDS)
 
+    def _http(self) -> httpx.Client:
+        """延迟创建并复用的 HTTP 客户端（同 base URL 长连接）。httpx.Client 可跨线程共享。"""
+        client = getattr(self, "_http_client", None)
+        if client is None:
+            client = httpx.Client(timeout=self._timeout(), follow_redirects=False, trust_env=False)
+            self._http_client = client
+        return client
+
     def _post(self, path: str, key: str, payload: dict) -> tuple[Optional[dict], Optional[str]]:
         """POST JSON 到 TokenHub。返回 (data, error)，二者必有其一为 None。"""
         base = (self.config.base_url or DEFAULT_BASE_URL).rstrip("/")
@@ -355,8 +363,8 @@ class TokenHubClient:
             "Accept": "application/json",
         }
         try:
-            with httpx.Client(timeout=self._timeout(), follow_redirects=False, trust_env=False) as client:
-                resp = client.post(url, json=payload, headers=headers)
+            # 复用同一个 httpx.Client（keep-alive）：避免 ASR/chat/TTS 每次调用都新建 TLS 连接。
+            resp = self._http().post(url, json=payload, headers=headers)
         except httpx.TimeoutException:
             return None, f"TokenHub 请求超时（{int(HTTP_TIMEOUT_SECONDS)} 秒）"
         except httpx.HTTPError as exc:
@@ -413,18 +421,24 @@ class TokenHubClient:
         return content if isinstance(content, str) else str(content)
 
     def _chat_completion(
-        self, key: str, model: str, messages: list[dict], *, max_tokens: int, temperature: float
+        self,
+        key: str,
+        model: str,
+        messages: list[dict],
+        *,
+        max_tokens: int,
+        temperature: float,
+        extra: Optional[dict] = None,
     ) -> tuple[Optional[str], Optional[str]]:
-        data, error = self._post(
-            "/chat/completions",
-            key,
-            {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            },
-        )
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if extra:
+            payload.update(extra)
+        data, error = self._post("/chat/completions", key, payload)
         if error:
             return None, error
         assert data is not None
@@ -447,8 +461,11 @@ class TokenHubClient:
                 {"role": "system", "content": CHAT_SYSTEM_PROMPT},
                 {"role": "user", "content": message},
             ],
-            max_tokens=1024,
+            max_tokens=256,
             temperature=0.2,
+            # hy4-flash 默认开启 deep thinking(high)；语音助手只需一句话，关掉思考更稳更快。
+            # 不关时推理会把 max_tokens 吃光，content 为空 → 语音 502「对话模型返回了空内容」。
+            extra={"thinking": {"type": "disabled"}},
         )
         if error:
             return {"ok": False, "error": error}

@@ -53,6 +53,8 @@ class _MedicinesPageState extends State<MedicinesPage> {
         _loading = false;
         _error = null;
       });
+      // 药品新增/编辑/启停/删除/恢复后都经过这里：重排系统每日提醒。
+      await widget.appState.syncScheduledDoseReminders(items);
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -76,6 +78,21 @@ class _MedicinesPageState extends State<MedicinesPage> {
     );
     if (!mounted || created == null) return;
     _showSnack('已添加药品：${created.name}（id=${created.id}）');
+    await _load(showSpinner: false);
+  }
+
+  /// 打开编辑页：复用 AddMedicinePage（initial 非空），保存走 PATCH。
+  Future<void> _openEdit(Medicine medicine) async {
+    final Medicine? updated = await Navigator.of(context).push<Medicine>(
+      MaterialPageRoute<Medicine>(
+        builder: (_) => AddMedicinePage(
+          appState: widget.appState,
+          initial: medicine,
+        ),
+      ),
+    );
+    if (!mounted || updated == null) return;
+    _showSnack('已保存修改：${updated.name}');
     await _load(showSpinner: false);
   }
 
@@ -178,6 +195,7 @@ class _MedicinesPageState extends State<MedicinesPage> {
             if (item.id == updated.id) updated else item,
         ];
       });
+      await widget.appState.syncScheduledDoseReminders(_items);
       _showSnack(
         updated.active
             ? '已启用：${updated.name}，会重新参与提醒/下次服药'
@@ -287,6 +305,12 @@ class _MedicinesPageState extends State<MedicinesPage> {
                 ),
               ),
               const SizedBox(width: 6),
+              IconButton(
+                key: Key('medicine_edit_${m.id}'),
+                tooltip: '编辑药品',
+                onPressed: deleting ? null : () => _openEdit(m),
+                icon: const Icon(Icons.edit_outlined),
+              ),
               Tooltip(
                 message: m.active ? '点一下停用（不再参与提醒）' : '点一下启用',
                 child: FilterChip(
@@ -337,6 +361,19 @@ class _MedicinesPageState extends State<MedicinesPage> {
           Text(
             '用法：${m.usage.trim().isEmpty ? '未填写' : m.usage.trim()}',
             style: theme.textTheme.bodyMedium?.copyWith(height: 1.4),
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: <Widget>[
+              Icon(Icons.inventory_2_outlined, size: 16, color: cs.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '仓位：${widget.appState.slotName(m.slot)}（${m.slot} 号仓）',
+                  style: theme.textTheme.bodyMedium,
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 10),
           if (m.times.isEmpty)

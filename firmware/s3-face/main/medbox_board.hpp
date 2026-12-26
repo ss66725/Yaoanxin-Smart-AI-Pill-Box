@@ -36,7 +36,6 @@ void medbox_board_tone(int freq_hz, int duration_ms);  // 纯音（只测功放�
 // 诊断：单音 / 录音回放（需要语音模块已初始化）
 void medbox_board_test_tone(void);
 void medbox_board_test_loopback(void);
-void medbox_board_record_test(void);
 
 
 // 供屏幕显示

@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:medbox_app/api/api_client.dart';
 import 'package:medbox_app/models.dart';
+import 'package:medbox_app/services/reminder_notification_service.dart';
 
 void main() {
   ApiClient clientWith(
@@ -266,6 +267,7 @@ void main() {
       'spec': '100mg',
       'usage': '按医嘱',
       'times': <String>['08:00'],
+      'slot': 1,
       'active': true,
       'user_id': 1,
     });
@@ -924,9 +926,7 @@ void main() {
 
     // 网关明确报错（SQLite 以字符串返回 command_id 也要能解析）。
     final httpError = clientWith((http.Request request) async {
-      return jsonResponse(<String, dynamic>{
-        'detail': '舵机命令入队失败：设备未连接',
-      }, 503);
+      return jsonResponse(<String, dynamic>{'detail': '舵机命令入队失败：设备未连接'}, 503);
     });
     expect(
       () => httpError.commandServo(slot: 3, action: 'open'),
@@ -987,87 +987,94 @@ void main() {
     expect(requested, isFalse);
   });
 
-  test('fetchDashboard 解析 servo_states / environment / environment_alerts', () async {
-    final api = clientWith((http.Request request) async {
-      return jsonResponse(<String, dynamic>{
-        'ok': true,
-        'device': <String, dynamic>{
-          'id': 'medbox-01',
-          'lid': 'closed',
-          'online': true,
-          'mode': 'device',
-        },
-        'medicines_count': 2,
-        'next': null,
-        'today_events': <dynamic>[],
-        'servo_states': <dynamic>[
-          <String, dynamic>{
-            'slot': 1,
-            'state': 'open',
-            'angle': 90,
+  test(
+    'fetchDashboard 解析 servo_states / environment / environment_alerts',
+    () async {
+      final api = clientWith((http.Request request) async {
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'device': <String, dynamic>{
+            'id': 'medbox-01',
+            'lid': 'closed',
+            'online': true,
+            'mode': 'device',
+          },
+          'medicines_count': 2,
+          'next': null,
+          'today_events': <dynamic>[],
+          'servo_states': <dynamic>[
+            <String, dynamic>{
+              'slot': 1,
+              'state': 'open',
+              'angle': 90,
+              'updated_at': '2026-12-25T10:00:00+08:00',
+            },
+            <String, dynamic>{'slot': 2, 'state': 'closed', 'angle': '0'},
+            // 越界角度当成无效读数，避免界面显示 999°。
+            <String, dynamic>{'slot': 3, 'state': 'closed', 'angle': 999},
+          ],
+          'environment': <String, dynamic>{
+            'temp_c': '26.5',
+            'humidity_pct': 55,
+            'alert': true,
+            'reasons': <dynamic>['温度 26.5 ℃ 高于上限 25.0 ℃', ''],
             'updated_at': '2026-12-25T10:00:00+08:00',
+            'thresholds': <String, dynamic>{
+              'temp_min_c': 18,
+              'temp_max_c': 25,
+              'humidity_min_pct': 40,
+              'humidity_max_pct': 70,
+            },
           },
-          <String, dynamic>{'slot': 2, 'state': 'closed', 'angle': '0'},
-          // 越界角度当成无效读数，避免界面显示 999°。
-          <String, dynamic>{'slot': 3, 'state': 'closed', 'angle': 999},
-        ],
-        'environment': <String, dynamic>{
-          'temp_c': '26.5',
-          'humidity_pct': 55,
-          'alert': true,
-          'reasons': <dynamic>['温度 26.5 ℃ 高于上限 25.0 ℃', ''],
-          'updated_at': '2026-12-25T10:00:00+08:00',
-          'thresholds': <String, dynamic>{
-            'temp_min_c': 18,
-            'temp_max_c': 25,
-            'humidity_min_pct': 40,
-            'humidity_max_pct': 70,
-          },
-        },
-        'environment_alerts': <dynamic>[
-          <String, dynamic>{
-            'id': 7,
-            'kind': 'temp_high',
-            'message': '温度 26.5 ℃ 超过上限 25.0 ℃',
-            'created_at': '2026-12-25T09:00:00+08:00',
-          },
-          <String, dynamic>{'id': 8, 'kind': 'humidity_low', 'message': '湿度过低'},
-        ],
+          'environment_alerts': <dynamic>[
+            <String, dynamic>{
+              'id': 7,
+              'kind': 'temp_high',
+              'message': '温度 26.5 ℃ 超过上限 25.0 ℃',
+              'created_at': '2026-12-25T09:00:00+08:00',
+            },
+            <String, dynamic>{
+              'id': 8,
+              'kind': 'humidity_low',
+              'message': '湿度过低',
+            },
+          ],
+        });
       });
-    });
 
-    final dashboard = await api.fetchDashboard();
+      final dashboard = await api.fetchDashboard();
 
-    expect(dashboard.servoStates, hasLength(3));
-    final left = dashboard.servoStates.first;
-    expect(left.slot, 1);
-    expect(left.slotLabel, '左仓');
-    expect(left.isOpen, isTrue);
-    expect(left.stateLabel, '已打开');
-    expect(left.angle, 90);
-    expect(left.updatedAt, '2026-12-25T10:00:00+08:00');
-    expect(dashboard.servoStates[1].angle, 0);
-    expect(dashboard.servoStates[2].angle, isNull);
-    expect(servoSlotLabel(2), '中仓');
-    expect(servoSlotLabel(3), '右仓');
+      expect(dashboard.servoStates, hasLength(3));
+      final left = dashboard.servoStates.first;
+      expect(left.slot, 1);
+      expect(left.slotLabel, '左仓');
+      expect(left.isOpen, isTrue);
+      expect(left.stateLabel, '已打开');
+      expect(left.angle, 90);
+      expect(left.updatedAt, '2026-12-25T10:00:00+08:00');
+      expect(dashboard.servoStates[1].angle, 0);
+      expect(dashboard.servoStates[2].angle, isNull);
+      expect(servoSlotLabel(2), '中仓');
+      expect(servoSlotLabel(3), '右仓');
 
-    final env = dashboard.environment!;
-    expect(env.tempC, 26.5);
-    expect(env.humidityPct, 55);
-    expect(env.alert, isTrue);
-    expect(env.reasons, hasLength(1));
-    expect(env.reasons.single, contains('高于上限'));
-    expect(env.thresholds.tempMinC, 18);
-    expect(env.thresholds.tempMaxC, 25);
-    expect(env.thresholds.humidityMinPct, 40);
-    expect(env.thresholds.humidityMaxPct, 70);
-    expect(env.hasReading, isTrue);
+      final env = dashboard.environment!;
+      expect(env.tempC, 26.5);
+      expect(env.humidityPct, 55);
+      expect(env.alert, isTrue);
+      expect(env.reasons, hasLength(1));
+      expect(env.reasons.single, contains('高于上限'));
+      expect(env.thresholds.tempMinC, 18);
+      expect(env.thresholds.tempMaxC, 25);
+      expect(env.thresholds.humidityMinPct, 40);
+      expect(env.thresholds.humidityMaxPct, 70);
+      expect(env.hasReading, isTrue);
 
-    expect(dashboard.environmentAlerts, hasLength(2));
-    expect(dashboard.environmentAlerts.first.id, 7);
-    expect(dashboard.environmentAlerts.first.kindLabel, '温度过高');
-    expect(dashboard.environmentAlerts[1].kindLabel, '湿度过低');
-  });
+      expect(dashboard.environmentAlerts, hasLength(2));
+      expect(dashboard.environmentAlerts.first.id, 7);
+      expect(dashboard.environmentAlerts.first.kindLabel, '温度过高');
+      expect(dashboard.environmentAlerts[1].kindLabel, '湿度过低');
+    },
+  );
 
   test('旧版 dashboard 缺少/类型不符的 servo、environment 字段时安全降级', () async {
     final api = clientWith((http.Request request) async {
@@ -1095,5 +1102,332 @@ void main() {
     expect(copied.servoStates, isEmpty);
     expect(copied.environment, isNull);
     expect(copied.environmentAlerts, isEmpty);
+  });
+
+  test('ChatMessage source：voice 解析，缺失/异常回退 text，旧构造兼容', () {
+    expect(
+      const ChatMessage(id: 1, role: 'user', content: '旧构造').source,
+      'text',
+    );
+    final voice = ChatMessage.fromJson(<String, dynamic>{
+      'id': 1,
+      'role': 'user',
+      'content': '语音来的',
+      'source': 'voice',
+    });
+    expect(voice.source, 'voice');
+    expect(voice.isVoice, isTrue);
+    expect(voice.voiceLabel, '语音提问');
+    expect(voice.roleLabel, '我');
+    final reply = ChatMessage.fromJson(<String, dynamic>{
+      'id': 2,
+      'role': 'assistant',
+      'content': '语音回的',
+      'source': ' Voice ',
+    });
+    expect(reply.source, 'voice');
+    expect(reply.voiceLabel, '语音回复');
+    expect(reply.roleLabel, 'AI 助手');
+    final missing = ChatMessage.fromJson(<String, dynamic>{
+      'id': 3,
+      'role': 'assistant',
+      'content': '旧数据',
+    });
+    expect(missing.source, 'text');
+    expect(missing.isVoice, isFalse);
+    expect(missing.voiceLabel, '');
+    for (final dynamic bad in <dynamic>[
+      null,
+      123,
+      true,
+      <String>['voice'],
+      <String, String>{'x': 'voice'},
+      'audio',
+      '',
+    ]) {
+      final msg = ChatMessage.fromJson(<String, dynamic>{
+        'id': 4,
+        'role': 'user',
+        'content': 'x',
+        'source': bad,
+      });
+      expect(msg.source, 'text', reason: '非法 source=$bad 应回退 text');
+    }
+    expect(
+      const ChatMessage(
+        id: 5,
+        role: 'user',
+        content: 'x',
+        source: 'voice',
+      ).voiceLabel,
+      '语音提问',
+    );
+  });
+
+  test(
+    'ackReminder POST /api/reminders/ack 只带 id；非法 id 本地拒绝；404 中文报错',
+    () async {
+      final List<http.Request> requests = <http.Request>[];
+      final api = clientWith((http.Request request) async {
+        requests.add(request);
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (body['id'] == 404) {
+          return jsonResponse(<String, dynamic>{
+            'ok': false,
+            'error': '提醒不存在',
+          }, 404);
+        }
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'id': body['id'],
+          'status': 'acked',
+        });
+      });
+      await api.ackReminder(7);
+      expect(requests, hasLength(1));
+      expect(requests.single.method, 'POST');
+      expect(requests.single.url.path, '/api/reminders/ack');
+      expect(jsonDecode(requests.single.body), <String, dynamic>{'id': 7});
+
+      expect(
+        () => api.ackReminder(0),
+        throwsA(
+          isA<ApiException>().having(
+            (ApiException e) => e.message,
+            'message',
+            contains('id 无效'),
+          ),
+        ),
+      );
+      expect(requests, hasLength(1), reason: '非法 id 不发请求');
+      expect(
+        () => api.ackReminder(404),
+        throwsA(
+          isA<ApiException>()
+              .having((ApiException e) => e.statusCode, 'statusCode', 404)
+              .having(
+                (ApiException e) => e.message,
+                'message',
+                allOf(contains('确认提醒失败（HTTP 404）'), contains('提醒不存在')),
+              ),
+        ),
+      );
+    },
+  );
+
+  test('fetchDashboard 解析 due_reminders、copyWith 保留；缺字段/类型不符安全降级', () async {
+    final api = clientWith((http.Request request) async {
+      return jsonResponse(<String, dynamic>{
+        'ok': true,
+        'device': <String, dynamic>{'id': 'medbox-01', 'lid': 'closed'},
+        'medicines_count': 2,
+        'next': null,
+        'today_events': <dynamic>[],
+        'due_reminders': <dynamic>[
+          <String, dynamic>{
+            'id': 11,
+            'user_id': 1,
+            'medicine_id': 3,
+            'name': '降压药',
+            'scheduled_for': '2026-12-26T08:00:00+08:00',
+            'scheduled_time': '08:00',
+            'text': '该吃药了，降压药，请按医嘱。',
+            'audio_url': '/api/audio/tts_11.mp3',
+            'status': 'pending',
+            'created_at': '2026-12-26T08:00:01+08:00',
+            'acked_at': null,
+          },
+          // 兼容 medicine_name 与字符串 id / 数字 medicine_id；时间从 scheduled_for 取。
+          <String, dynamic>{
+            'id': '12',
+            'medicine_id': '4',
+            'medicine_name': '补钙药',
+            'scheduled_for': '2026-12-26T20:30:00+08:00',
+            'status': 'pending',
+          },
+          'bad-item',
+          // 没有有效 id：保留（id=0），显示退回“药品 #id”，界面禁用确认。
+          <String, dynamic>{'medicine_id': 5, 'name': '', 'status': 'pending'},
+        ],
+      });
+    });
+    final dashboard = await api.fetchDashboard();
+    expect(dashboard.dueReminders, hasLength(3));
+    final first = dashboard.dueReminders.first;
+    expect(first.id, 11);
+    expect(first.userId, 1);
+    expect(first.medicineId, 3);
+    expect(first.medicineName, '降压药');
+    expect(first.displayName, '降压药');
+    expect(first.scheduledTime, '08:00');
+    expect(first.timeLabel, '08:00');
+    expect(first.text, contains('请按医嘱'));
+    expect(first.audioUrl, '/api/audio/tts_11.mp3');
+    expect(first.status, 'pending');
+    expect(first.isPending, isTrue);
+    expect(first.statusLabel, '待确认');
+    expect(first.createdAt, isNotNull);
+    final second = dashboard.dueReminders[1];
+    expect(second.id, 12);
+    expect(second.medicineId, 4);
+    expect(second.medicineName, '补钙药');
+    expect(second.scheduledTime, '');
+    expect(second.timeLabel, '20:30');
+    final third = dashboard.dueReminders[2];
+    expect(third.id, 0);
+    expect(third.displayName, '药品 #5');
+
+    final copied = dashboard.copyWith(
+      device: DeviceInfo.fromJson(<String, dynamic>{'id': 'x', 'lid': 'open'}),
+    );
+    expect(copied.dueReminders, same(dashboard.dueReminders));
+    expect(copied.dueReminders.first.displayName, '降压药');
+
+    // 旧版网关完全没有 due_reminders，或字段类型不对 → 空列表。
+    expect(
+      DashboardData.fromJson(<String, dynamic>{
+        'device': <String, dynamic>{'id': 'x'},
+      }).dueReminders,
+      isEmpty,
+    );
+    for (final dynamic bad in <dynamic>[
+      'not-a-list',
+      42,
+      <String, dynamic>{'id': 1},
+      null,
+    ]) {
+      final d = DashboardData.fromJson(<String, dynamic>{
+        'device': <String, dynamic>{},
+        'due_reminders': bad,
+      });
+      expect(d.dueReminders, isEmpty, reason: 'due_reminders=$bad 应降级为空');
+    }
+    final mixed = DashboardData.fromJson(<String, dynamic>{
+      'device': <String, dynamic>{},
+      'due_reminders': <dynamic>[
+        null,
+        'x',
+        3,
+        <String, dynamic>{'id': 5, 'name': '仅名字'},
+      ],
+    });
+    expect(mixed.dueReminders.map((DueReminder r) => r.id).toList(), <int>[5]);
+  });
+
+  test('本地通知正文包含药名/计划时间/提醒文本（纯函数，不触碰插件）', () {
+    final reminder = DueReminder.fromJson(<String, dynamic>{
+      'id': 1,
+      'name': '降压药',
+      'scheduled_time': '08:00',
+      'text': '该吃药了，降压药，请按医嘱。',
+      'status': 'pending',
+    });
+    expect(kDueReminderNotificationTitle, '该吃药了 · 药安心');
+    final body = buildDueReminderNotificationBody(reminder);
+    expect(body, contains('降压药'));
+    expect(body, contains('08:00'));
+    expect(body, contains('请按医嘱'));
+    final noText = DueReminder.fromJson(<String, dynamic>{
+      'id': 2,
+      'medicine_id': 9,
+      'status': 'pending',
+    });
+    expect(buildDueReminderNotificationBody(noText), contains('药品 #9'));
+  });
+
+  test('PATCH 编辑药品 / PUT 仓位命名：请求体与解析符合新契约', () async {
+    final Map<String, Map<String, dynamic>> calls =
+        <String, Map<String, dynamic>>{};
+    final api = clientWith((http.Request request) async {
+      final String key = '${request.method} ${request.url.path}';
+      calls[key] = jsonDecode(request.body) as Map<String, dynamic>;
+      if (request.method == 'PATCH') {
+        return jsonResponse(<String, dynamic>{
+          'ok': true,
+          'item': <String, dynamic>{
+            'id': 9,
+            'user_id': 1,
+            'slot': 3,
+            'name': '示例药-改',
+            'spec': '20mg',
+            'usage': '饭后服用',
+            'times': <String>['08:00', '20:00'],
+            'active': true,
+          },
+        });
+      }
+      final dynamic items = calls[key]!['items'];
+      return jsonResponse(<String, dynamic>{'ok': true, 'items': items});
+    });
+
+    final updated = await api.updateMedicine(
+      9,
+      name: '示例药-改',
+      spec: '20mg',
+      usage: '饭后服用',
+      times: const <String>['08:00', '20:00'],
+      slot: 3,
+      active: true,
+    );
+    expect(calls['PATCH /api/medicines/9'], <String, dynamic>{
+      'name': '示例药-改',
+      'spec': '20mg',
+      'usage': '饭后服用',
+      'times': <String>['08:00', '20:00'],
+      'slot': 3,
+      'user_id': 1,
+      'active': true,
+    });
+    expect(updated.slot, 3);
+    expect(updated.times, <String>['08:00', '20:00']);
+
+    final names = await api.updateSlotNames(<int, String>{
+      1: '降压药',
+      2: '维生素',
+      3: '胃药',
+    });
+    expect(calls['PUT /api/slot_names'], <String, dynamic>{
+      'items': <Map<String, dynamic>>[
+        <String, dynamic>{'slot': 1, 'name': '降压药'},
+        <String, dynamic>{'slot': 2, 'name': '维生素'},
+        <String, dynamic>{'slot': 3, 'name': '胃药'},
+      ],
+    });
+    expect(names, <int, String>{1: '降压药', 2: '维生素', 3: '胃药'});
+  });
+
+  test('模型解析：Medicine.slot 默认 1、Dashboard.slotNames 默认左/中/右', () {
+    final Medicine oldMedicine = Medicine.fromJson(<String, dynamic>{
+      'id': 1,
+      'name': '旧药',
+      'spec': '',
+      'usage': '',
+      'times': <String>[],
+      'active': true,
+    });
+    expect(oldMedicine.slot, 1);
+    final Medicine weired = Medicine.fromJson(<String, dynamic>{
+      'id': 2,
+      'name': '坏 slot',
+      'times': <String>[],
+      'slot': 9,
+    });
+    expect(weired.slot, 1);
+    final DashboardData d = DashboardData.fromJson(<String, dynamic>{
+      'device': <String, dynamic>{'id': 'medbox-01'},
+      'slot_names': <Map<String, dynamic>>[
+        <String, dynamic>{'slot': 1, 'name': '降压药'},
+        <String, dynamic>{'slot': 2, 'name': ' '},
+      ],
+    });
+    expect(d.slotNames[1], '降压药');
+    expect(d.slotNames[2], '中仓');
+    expect(d.slotNames[3], '右仓');
+    expect(
+      DashboardData.fromJson(<String, dynamic>{
+        'device': <String, dynamic>{'id': 'x'},
+      }).slotNames[1],
+      '左仓',
+    );
   });
 }

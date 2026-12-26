@@ -25,7 +25,7 @@
 ## 2. 数据与密钥
 
 - **仓库不包含**：`.env`、TokenHub API key、WiFi 密码/SSID、家庭数据库、真实药品/人脸照片、原始抓拍、串口日志、APK 构建产物。
-- **配置模板**：`gateway/.env.example`、`firmware/s3-main/medbox_s3/config.example.h`、`firmware/s3-face/main/dev_config.example.h` 只含占位符；默认 `TOKENHUB_MOCK=1` 可离线体验。
+- **配置模板**：`gateway/.env.example`、`firmware/s3-main/medbox_s3/config.example.h` 只含占位符；默认 `TOKENHUB_MOCK=1` 可离线体验。`firmware/s3-face/main/checkin_net.cpp` 当前仍带开发热点/网关硬编码（不是公共部署配置），公开分发前请替换成占位符或配网方案。
 - **密钥位置**：只在本机 `gateway/.env`；App/Web/固件只访问局域网网关，不持有 TokenHub key。**不要**把 key 放进 App、PPT、Git 提交、聊天截图或公开网盘。
 - **泄露处理**：若曾把真实 key 写进聊天/公共文件/旧仓库，应立即在云控制台**撤销并轮换**；不要仅删除消息，历史可能已留存。
 - **数据库**：`gateway/data/medbox.db` 为运行时本地数据库；`.gitignore` 排除，不随仓库分发。公开演示请使用合成药品/测试账号。
