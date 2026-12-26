@@ -81,8 +81,8 @@ REQUEST_ID_MAX_LEN = 64
 
 # 三仓舵机（1=左 / 2=中 / 3=右）
 SERVO_SLOTS = db.SERVO_SLOTS
-SERVO_OPEN_DEFAULT_ANGLE = 90
-SERVO_CLOSE_DEFAULT_ANGLE = 0
+SERVO_OPEN_DEFAULT_ANGLE = 180  # 2026-12-26 用户实测定：开盖 180°（对应固件 MEDBOX_SERVO_OPEN_DEG=180）
+SERVO_CLOSE_DEFAULT_ANGLE = 135  # 2026-12-26 用户定：关闭 180→135（对应固件 MEDBOX_SERVO_CLOSE_DEG=135）
 SERVO_ANGLE_MIN = 0
 SERVO_ANGLE_MAX = 180
 
@@ -844,7 +844,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         return target
 
     def servo_state_items(device_id: str) -> list[dict]:
-        """固定返回 1..3 三仓；没上报过的仓用 closed / 0° / updated_at=null。"""
+        """固定返回 1..3 三仓；没上报过的仓用 closed / 135° / updated_at=null。"""
         stored = db.list_servo_states(cfg.db_path, device_id)
         items: list[dict] = []
         for slot in SERVO_SLOTS:
@@ -888,7 +888,7 @@ def create_app(config: Optional[Config] = None) -> FastAPI:
         return {"slot": int(slot), "action": action, "angle": int(angle)}
 
     def resolve_servo_angle(action: str, angle: Optional[int]) -> int:
-        """显式 angle 优先；省略时 open=90、close=0。非法角度 400。"""
+        """显式 angle 优先；省略时 open=180、close=135。非法角度 400。"""
         if angle is None:
             return SERVO_OPEN_DEFAULT_ANGLE if action == "open" else SERVO_CLOSE_DEFAULT_ANGLE
         if isinstance(angle, bool) or not isinstance(angle, int):

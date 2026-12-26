@@ -4,6 +4,11 @@
 
 ## 2026-12-26 — v1.4.3+2006 App + 提醒/仓位联动开发进展
 
+### 晚间补记 — 三仓舵机实机标定
+- 舵机最终行程改为 **开盖 135°→180°、关盖 180°→135°**：固件 `MEDBOX_SERVO_OPEN_DEG=180.0f` / `MEDBOX_SERVO_CLOSE_DEG=135.0f`，网关 `SERVO_OPEN_DEFAULT_ANGLE=180` / `SERVO_CLOSE_DEFAULT_ANGLE=135`；`servo` 默认角、状态占位角与相关测试同步更新，用户真机确认开合成功。
+- 固件新增串口直调命令 **`x<slot> <angle>`**（例 `x1 135`，不经过网关，0–180 限幅并回报 `servo_state`）；`medbox_board` 任务栈由 3072 提至 8192，修复 `report_servo_state()` HTTP POST 栈溢出导致的复位。
+- 验证：`build-open180-close135.log` 构建通过、分块烧录 68 块校验通过，开机日志 `open=180 close=135`；舵机相关网关测试 **50 passed**。到点自动开仓/确认关仓/语音整链仍待真机闭环。
+
 ### Added
 - 药品仓位 `slot`（1/2/3，启动自动迁移旧库）、自定义仓位名 `slot_names` 与 `GET/PUT /api/slot_names`。
 - 到点提醒自动打开对应药仓（`SERVO_AUTO=1`，可配置）、合并语音播报仓位/药名/用法；确认按钮成功写入 `taken` 后自动关闭药仓并播报。
@@ -18,6 +23,7 @@
 ### Verified (本地 2026-12-26)
 - 网关 `pytest -q tests`：**226 passed, 1 warning**。
 - App：`flutter analyze` 0 issues；`flutter test` **100 passed**；v1.4.3+2006 release APK 构建成功（APK 不入库）。
+- 舵机专项：`pytest -q tests/test_device_control.py tests/test_med_slot_flow.py` → **50 passed**；三仓舵机实机确认开 180° / 关 135°。
 - **未真机验收**：自动开/关药仓、功放提醒/环境语音、确认抓拍、App 系统闹钟（含重启/Doze）、人脸筛帧与 AI 控舵机。详见 `docs/PROGRESS-2026-12-26.md` 与各子目录 README。
 
 ## v0.2.0 — 2026-12-24（当前开源基线）

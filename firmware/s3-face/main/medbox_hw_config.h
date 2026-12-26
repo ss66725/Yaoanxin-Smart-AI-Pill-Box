@@ -50,9 +50,9 @@
  * 2. 舵机（SG90）角度与 PWM
  * =========================================================================*/
 
-/* 开盖 = 90°，关盖 = 0°（用户可调；改这里即可，不必改 servo_bank.cpp） */
-#define MEDBOX_SERVO_OPEN_DEG       90.0f
-#define MEDBOX_SERVO_CLOSE_DEG      0.0f
+/* 开盖 = 180°，关盖 = 135°（2026-12-26 用户定：开启 135→180，关闭 180→135） */
+#define MEDBOX_SERVO_OPEN_DEG       180.0f
+#define MEDBOX_SERVO_CLOSE_DEG      135.0f
 
 /* 50Hz（20ms 周期），脉宽 500~2500us 覆盖 SG90 的 0~180° */
 #define MEDBOX_SERVO_PWM_FREQ_HZ    50

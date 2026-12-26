@@ -26,6 +26,9 @@ esp_err_t medbox_board_start(const char *gateway_base);
 // 本地动作（串口自测用）
 void medbox_board_servo_toggle(int slot);      // 1..3，切换开/关
 esp_err_t medbox_board_servo_set(int slot, bool open);
+
+// 串口诊断：直接把指定仓设到 angle（0~180），不经过网关
+void medbox_board_servo_set_angle(int slot, float angle);
 void medbox_board_print_status(void);          // 打印 DHT / 舵机 / 输入 / 语音状态
 void medbox_board_voice_touch(void);           // 等价于一次触摸：开始/停止录音
 void medbox_board_confirm_taken(void);         // 等价于按一次按键

@@ -156,6 +156,26 @@ void WhoCheckinApp::serial_loop()
         case 'i':
             checkin_net_log_status();
             break;
+        case 'x': {
+            // 串口直接设舵机角度（不经过网关）：x<slot> <angle>，例如 x1 110
+            char line[32] = {};
+            int n = 0;
+            int c2 = EOF;
+            while ((c2 = getchar()) != EOF && c2 != '\n' && n < (int)sizeof(line) - 1) {
+                if (c2 != '\r') line[n++] = (char)c2;
+            }
+            line[n] = '\0';
+            int slot = 0;
+            float angle = 0;
+            if (sscanf(line, "%d %f", &slot, &angle) == 2) {
+                ESP_LOGI(TAG, "serial set servo: slot=%d angle=%.0f", slot, (double)angle);
+                medbox_board_servo_set_angle(slot, angle);
+            } else {
+                ESP_LOGW(TAG, "bad serial servo cmd process; use x<slot> <angle>, e.g. x1 110");
+            }
+            break;
+        }
+
         case '1':
         case '2':
         case '3':

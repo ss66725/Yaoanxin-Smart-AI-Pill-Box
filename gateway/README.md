@@ -2,6 +2,8 @@
 
 FastAPI + SQLite（标准库 `sqlite3`）实现的局域网网关：v1 对应 [`API_CONTRACT.md`](../API_CONTRACT.md)（已冻结），v0.2 对应 [`API_CONTRACT-v0.2.md`](../API_CONTRACT-v0.2.md)，2026-12-25 又增补了三仓舵机 / 环境 / 按键确认 / 语音入口（见第 5 节）。
 
+> **2026-12-26 晚最终舵机标定（以此为准）**：`SERVO_OPEN_DEFAULT_ANGLE=180`、`SERVO_CLOSE_DEFAULT_ANGLE=135`；三仓实机确认开 135°→180°、关 180°→135°。下方更早「傍晚/本轮」记录中的 90°/0° 是当时历史值；串口直调 `x<slot> <angle>` 见固件 README。
+>
 > **2026-12-26 v1.4.3 App 整合（全量 `pytest` 225 passed）：**
 > - App 升级到队友 v1.4.3+2006：后台系统闹钟（每日到点 + 漏服自查，Android AlarmManager）、真实 IANA 时区修复、设备信息移至设置、首页重排、滚轮时间选择、药品编辑/仓位/仓位改名等全部保留。
 > - 网关 dashboard 新增 `missed_grace_seconds`（= 配置 `MISSED_GRACE_SECONDS` 的整数值，当前演示 60 秒），供 App 安排“漏服自查”系统提醒；此前 App 取不到会默认 600，与网关 60 秒不一致。其余接口兼容。
@@ -195,9 +197,9 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 | GET | `/api/device/command?device_id=medbox-01` | 取最老的一条 pending 命令并标记 delivered。`cmd="open"` 严格返回 `{cmd:"open",id}`（不多带字段）；`cmd="servo"` 额外带 `slot/action/angle`；无命令严格 `{cmd:"none",id:null}` |
 | POST | `/api/device/state` | `{device_id?, lid:"open"|"closed", online?}` → `{ok:true}`；更新 `last_seen`；`closed→open` 记一条 `opened` 事件 |
 | GET | `/api/device/state` | `{ok, device:{id,lid,online,mode,last_seen}}` |
-| POST | `/api/device/servo` | 三仓舵机命令入队：JSON `{slot:1|2|3, action:"open"|"close", angle?:0..180}`。`open` 默认 90°、`close` 默认 0°，显式 `angle` 优先 → `{ok:true, command_id}`；非法 `slot/action/angle` 400。只排队不直接控制硬件（mock 循环不会领走它） |
-| POST | `/api/device/servo_state` | 设备上报舵机状态：JSON `{device_id?, states:[{slot, state:"open"|"closed", angle?}]}`，可只报部分仓（未报的仓不变）；省略 `angle` 时按状态取 90/0。重复 `slot`、越界、非法 `state` 一律 400 → `{ok:true}` |
-| GET | `/api/device/servo_state?device_id=` | 固定返回 1..3 三仓 `items:[{slot,state,angle,updated_at}]`；从未上报的仓为 `closed / 0 / null` |
+| POST | `/api/device/servo` | 三仓舵机命令入队：JSON `{slot:1|2|3, action:"open"|"close", angle?:0..180}`。`open` 默认 180°、`close` 默认 135°，显式 `angle` 优先 → `{ok:true, command_id}`；非法 `slot/action/angle` 400。只排队不直接控制硬件（mock 循环不会领走它） |
+| POST | `/api/device/servo_state` | 设备上报舵机状态：JSON `{device_id?, states:[{slot, state:"open"|"closed", angle?}]}`，可只报部分仓（未报的仓不变）；省略 `angle` 时按状态取 180/135。重复 `slot`、越界、非法 `state` 一律 400 → `{ok:true}` |
+| GET | `/api/device/servo_state?device_id=` | 固定返回 1..3 三仓 `items:[{slot,state,angle,updated_at}]`；从未上报的仓为 `closed / 135 / null` |
 | POST | `/api/device/confirm_taken` | 按键确认已服用（**仅单用户**）：JSON `{device_id?, face_id?, user_id?, medicine_id?, request_id?}`。`face_id`/`user_id` 只支持 1（省略即 1；给别的值 400 + 中文说明）。药品选择：显式 `medicine_id`（校验属主，非法 404）→ 当天最早的 pending 到点提醒（用它的 `medicine_id/scheduled_for` 并 ack 该提醒）→ `compute_next_dose` 的下一份 active 药（`scheduled_at=null`）→ 都没有则 404。写一条 `events.type=taken`，返回 `{ok, item, medicine_id, medicine_name, message}`；带 `request_id` 时按 `device_id+request_id` 幂等，重复请求回放首次结果、不重复写事件 |
 | POST | `/api/device/environment` | DHT11 上报：JSON `{device_id?, temp_c, humidity_pct}`（合法范围 -40..80℃ / 0..100%）；超阈值时**只在正常→告警（或首次越界）**写一条 `environment_alerts(kind="alert")`，恢复正常时写一条 `kind="recovered"`，避免每 2 秒刷屏。返回 `{ok, alert, newly_alert, reasons[], thresholds{}, latest{}}` |
 | GET | `/api/device/environment?device_id=&limit=20` | `{ok, latest\|null, thresholds, alerts[]}`；`alerts` 最新在前（`limit` 夹在 1..200），每条含 `kind/temp_c/humidity_pct/reasons[]/message/created_at` |
@@ -220,7 +222,7 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 - **音频文件名**：`tts_<日期时间>_<随机>.mp3`，`audio_url` 形如 `/api/audio/tts_20261223_232000_ab12cd34.mp3`；音频文件不自动清理，可手动清空 `data/audio/`。
 - **事件顺序**：`/api/events` 与 `today_events` 均为最新在前；`scheduled_at` 原样保存调用方给的字符串，不参与排序。
 - **`due_reminders`**：仅 `scheduled_reminders.status='pending'` 且 `substr(scheduled_for, 1, 10)` 等于本地今天；按 `scheduled_for, scheduled_time, id` 升序；字段含 `id, medicine_id, name, scheduled_for, scheduled_time, text, audio_url, status, created_at, acked_at`（`name` 取当前药品名，药品已删除时为空串）。昨天的 pending 不会出现在今天首页。
-- **舵机角度**：`open` 不传 `angle` 按 90°、`close` 不传按 0°；显式 `angle` 优先（0..180 整数）。`commands.payload` 存 `{"slot","action","angle"}`；命令 payload 损坏/缺失时按 `slot=1 / close / 0°` 下发，避免板子乱转。
+- **舵机角度**：`open` 不传 `angle` 按 180°、`close` 不传按 135°（2026-12-26 晚最终标定）；显式 `angle` 优先（0..180 整数）。`commands.payload` 存 `{"slot","action","angle"}`；命令 payload 损坏/缺失时按 `slot=1 / close / 135°` 下发，避免板子乱转。
 - **`confirm_taken` 的药品优先级**：显式 `medicine_id`（必须属于当前用药人）→ 当天最早的 pending `scheduled_reminders`（用它记录的 `medicine_id` 与 `scheduled_for`，并同时 ack 这条提醒）→ `compute_next_dose` 的下一份 active 药（`scheduled_at=null`）→ 404。`user_id` 与 `face_id` 目前只支持 1（多用户映射未实现）。
 - **环境告警只在“状态迁移”时落库**：每条读数都会进 `environment_readings`，但 `environment_alerts` 只在“正常→告警（或首次越界）”写 `kind=alert`、在“告警→正常”写 `kind=recovered`；持续越界不会每 2 秒刷一条。`alert` 表示本条读数是否越界，`newly_alert` 表示这次是否新写了 alert 记录。
 - **PCM 音频**：`/api/device/voice_ask` 返回的 `.pcm` 是**裸 16-bit 小端、单声道、16000Hz**（无 WAV 头），文件名 `tts_<日期时间>_<随机>.pcm`；板子可按固定格式直接写 I2S（MAX98357），不需要再解析容器。
@@ -264,7 +266,7 @@ cd /d D:\02_AI\02ai_practice\medbox-gateway
 - `tests/test_board_camera.py` 覆盖：RGB565 big-endian → PNG（含左右翻正）、合成 240×240 帧、坏长度/坏尺寸；`GET /api/camera/snapshot.png` 成功、配置地址、板子超时/非 200/长度异常 502；`POST /api/device/medicine_scan` 走 mock TokenHub、传给 vision 的确为翻正 PNG、不写药品库/events/不存原图、模型失败/板子失败 502；前端预览/按钮静态标记。测试用 `BOARD_URL=http://127.0.0.1:9` 或 monkeypatch，不访问真实板子、真实 TokenHub。
 - `tests/test_units.py` 覆盖：识药文本解析（纯 JSON / ```json / 夹带说明 / null / 数字 / 花括号干扰）、`.env` 解析、环境变量布尔、`compute_next_dose`（同分钟、并列、跨天、停用）、提醒文案、TTS 截断、时间校验；并用 `httpx.MockTransport` **离线**走通 chat / vision / ASR / TTS 的真实 payload 组装、解析、下载、超时、HTTP 错误、Key 脱敏等路径。
 - `tests/test_scheduler.py` 覆盖：`due_medicines` 纯函数、间隔下限/默认值与 `Config.from_env` 的 `SCHEDULER_*` 读取；固定时间下同分钟多药生成、同分钟重复不再调 TTS、ack 后同分钟不重复、第二天可再生成、停用药不提醒；TTS 失败仍生成文本提醒和 `events.reminder` 并记录 warning、重试不重复；`dashboard.due_reminders` 只含今天 pending 且按时间升序、ack 后消失、重复 ack 幂等、404/422；手动 trigger 不占调度时段且 mock 音频可下载；lifespan 后台循环（注入 `08:00:05`、间隔 5s）自动生成 due、mock 音频可下载、ack 后下一轮不重复且 TTS 只调用一次；旧库自动补建新表且数据不丢。
-- `tests/test_device_control.py` 覆盖：舵机入队/领取（含 `open` 默认 90°、`close` 默认 0°、显式 angle 优先、非法 slot/action/angle 400、payload 损坏兜底）；旧 `open` 命令响应严格不变；mock 设备循环不会吞掉舵机命令、且舵机排在前面时仍能领到 `open`；`servo_state` 默认 1..3、部分上报 upsert、重复 slot/越界 400；dashboard 新旧键；`confirm_taken` 显式药/最早的到点提醒（并 ack）/next 药/无药 404/face_id≠1 与 user_id≠1 400/`request_id` 幂等（含药品删除后重放）；环境正常/超温/超湿/仅迁移一次告警/恢复/自定义阈值/范围校验/dashboard；语音入口 mock 全链（WAV → ASR → chat → PCM）、板式无扩展名上传、ASR/chat/TTS 失败 502、识别为空 400、`.pcm` 下载与文件名校验；`tts_pcm` mock 静音与真实 payload（`output_format=pcm`、采样率、base64 内联）；旧库自动补 `commands.payload` 与新表。
+- `tests/test_device_control.py` 覆盖：舵机入队/领取（含 `open` 默认 180°、`close` 默认 135°、显式 angle 优先、非法 slot/action/angle 400、payload 损坏兜底）；旧 `open` 命令响应严格不变；mock 设备循环不会吞掉舵机命令、且舵机排在前面时仍能领到 `open`；`servo_state` 默认 1..3、部分上报 upsert、重复 slot/越界 400；dashboard 新旧键；`confirm_taken` 显式药/最早的到点提醒（并 ack）/next 药/无药 404/face_id≠1 与 user_id≠1 400/`request_id` 幂等（含药品删除后重放）；环境正常/超温/超湿/仅迁移一次告警/恢复/自定义阈值/范围校验/dashboard；语音入口 mock 全链（WAV → ASR → chat → PCM）、板式无扩展名上传、ASR/chat/TTS 失败 502、识别为空 400、`.pcm` 下载与文件名校验；`tts_pcm` mock 静音与真实 payload（`output_format=pcm`、采样率、base64 内联）；旧库自动补 `commands.payload` 与新表。
 - `tests/test_chat_source.py` 覆盖：新库 `chat_messages.source` 默认 `text`；旧库（无 `source` 列）启动后自动补列、旧记录 `source=text` 且可继续写 `voice`，重复迁移幂等；`/api/chat` 写 `text`、响应字段不变、多用户仍可用；`voice_ask` mock 全链写两条 `voice`、归属 `user_id=1`、响应带 `user_id` 且旧字段兼容，显式 `user_id=1` 可成功；非法 `user_id`（2/0/-1/abc/1.5）400 且不调用 ASR、不写记录；文字发送后列表来源为 `voice` 后接 `text`。
 - 测试临时文件优先写系统临时目录；若当前环境系统临时目录不可写，则回退到仓库根 `.tmp/medbox-gateway-tests/`（不写入 `medbox-gateway/` 源码目录）。
 - 测试 `conftest.py` 固定 `BOARD_ROTATE=90`，不受本机 `.env` 中按硬件安装方向配置的旋转角影响。
@@ -300,7 +302,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/device/open -ContentTyp
 - **ASR 时长未校验**：只校验扩展名与 ≤3MB，不解析音频时长；请调用方保证 ≤60s。图片/音频仅按扩展名/content-type 判断类型，不做解码校验。
 - **TokenHub 真实效果依赖账号与模型**：超时/限流/额度不足都会返回 502 + `ok:false`，不自动重试；长文本、复杂标签图的识别准确率需人工复核（`need_confirm` 恒为 true，不做诊断/自动配药/自动剂量）。
 - **mock 数据是固定的**，仅用于联调；TTS mock 是 0.6 秒静音 MP3，PCM mock 是同长度静音（16-bit/16k/单声道）。
-- **舵机只入队，不下发物理确认**：`POST /api/device/servo` 只往 `commands` 写一条 `cmd="servo"`，由板子轮询领走执行；网关无法知道舵机是否真的转到位。`servo_states` 是设备上报值，没上报过的仓是接口层补的占位默认值（`closed / 0° / updated_at=null`），不能当作真实姿态。mock 设备循环**不模拟**舵机动作（只处理 `open`），所以 mock 下舵机命令会留在队列里等人取。
+- **舵机只入队，不下发物理确认**：`POST /api/device/servo` 只往 `commands` 写一条 `cmd="servo"`，由板子轮询领走执行；网关无法知道舵机是否真的转到位。`servo_states` 是设备上报值，没上报过的仓是接口层补的占位默认值（`closed / 135° / updated_at=null`），不能当作真实姿态。mock 设备循环**不模拟**舵机动作（只处理 `open`），所以 mock 下舵机命令会留在队列里等人取。
 - **按键确认是单用户**：`confirm_taken` 的 `user_id`/`face_id` 只支持 1，多人映射未实现（给别的值返回 400）。`request_id` 幂等只在同一 `device_id` 下生效，且只保证“同一次请求不会写两条 taken”，不代表真实服药确认。
 - **语音聊天只归属默认用药人**：`/api/device/voice_ask` 的 multipart `user_id` 目前仅支持 1（省略即 1），给其他值返回 400；多用户语音映射待实现。`source` 由调用的接口决定（`/api/chat`→`text`、`voice_ask`→`voice`），网关不额外校验音频是否真来自板子。
 - **环境阈值只是数值比较**：读数由设备主动上报（网关不轮询 DHT11）；告警/恢复按“进程内最近一次迁移记录”判断边沿，网关重启后若仍在越界会按首次越界再写一条 `alert`。告警文案仅供提醒，不是医疗诊断。

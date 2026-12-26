@@ -1,5 +1,7 @@
 # AI 药盒 · ESP32-S3 人脸识别 + WiFi 上报 + 实时预览（稳定基线）
 
+> **2026-12-26 晚最新（三仓舵机已上板实测）**：开盖 **180°**、关盖 **135°**（行程 135°↔180°；`main/medbox_hw_config.h`：`MEDBOX_SERVO_OPEN_DEG=180.0f`、`MEDBOX_SERVO_CLOSE_DEG=135.0f`）。整包编译/分块烧录通过，开机日志 `SERVO: init done: 3/3 slots ready (timer2 ch3-5, 50Hz, open=180 close=135)`。串口直调 `x<仓号> <角度>`（例 `x1 135`，slot=1/2/3，angle 0–180，直接执行并上报 `servo_state`，不经过网关）；打开串口可能复位板子，复位后回默认 135°。修复：`medbox_board` 任务栈 3072→8192 字节，避免执行命令后上报状态时栈溢出复位。**到点自动开仓→确认关仓→语音整链仍待真机复验**；下方 12-25 段落为历史记录，角度等以本段和 `docs/PROGRESS-2026-12-26.md` 为准。
+
 > **2026-12-25 当前状态（分两层，别混）：**
 > 1. **已上板验收的基线**：纯 WiFi 稳定版（`build-wifi-only-final.log`，`0x489a30`，app 余 34%）——预览 200、真实人脸 `sim=0.82` → HTTP 200。
 > 2. **当前 `main/` 已在这份基线上加入外设总集成**（DHT11 / 按键 / 触摸 / 三路舵机 / 语音 + 网关命令轮询），整包 `idf.py build` 通过（`0x494d70`，app 余 33%），**但这份新固件还没有串口/外设验收记录，所有新外设未上板验证**。
@@ -33,7 +35,7 @@
 | `voice_assistant.*` | I2S 全双工 16k/16bit/单声道：触摸1 录音（≤15s，PSRAM 缓冲）→ 触摸2 停止 → 上传 `/api/device/voice_ask` → 下载 PCM → MAX98357 播放；另有 DHT 超限提示音 |
 | `medbox_board.*` | 总集成：10ms 输入轮询、2s 读 DHT、30s 上报 `/api/device/environment`、1s 轮询 `/api/device/command` 执行 servo；按键 → `/api/device/confirm_taken`；触摸 → 语音 |
 
-串口新增（115200，左边 USB）：`1`/`2`/`3` = 左/中/右舵机开合切换；`k` = 模拟按键确认；`v` = 模拟触摸开始/停止语音；`T` = 打印板级状态（DHT/舵机/输入/语音）；`B` = 播报提示音。原 `e/r/d/a/s/i/t/h` 保留。
+串口新增（115200，左边 USB）：`1`/`2`/`3` = 左/中/右舵机开合切换；`x<仓号> <角度>` = 指定仓直接设角度（0–180，例 `x1 135`，2026-12-26 晚新增）；`k` = 模拟按键确认；`v` = 模拟触摸开始/停止语音；`T` = 打印板级状态（DHT/舵机/输入/语音）；`B` = 播报提示音。原 `e/r/d/a/s/i/t/h` 保留。
 
 新依赖（`main/CMakeLists.txt`）：`json`、`esp_driver_i2s`、`esp_driver_ledc`、`esp_driver_gpio`、`esp_psram`。
 

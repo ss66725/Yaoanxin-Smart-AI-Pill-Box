@@ -97,7 +97,7 @@ def test_due_opens_slot_and_confirm_button_closes_it(make_config, run_gateway, t
         open_row = _wait_until(lambda: _command_rows(cfg.db_path, "auto_reminder_open"))
         assert open_row, "到点提醒没有自动打开对应药仓"
         cmd1 = _next_command(c)
-        assert cmd1 == {"cmd": "servo", "id": open_row[0]["id"], "slot": 2, "action": "open", "angle": 90}
+        assert cmd1 == {"cmd": "servo", "id": open_row[0]["id"], "slot": 2, "action": "open", "angle": 180}
         # 自动流程只入队一条语音（合并“维生素已打开。该吃药了…”），不会多发一条 servo_voice
         speech_rows = _wait_until(lambda: _command_rows(cfg.db_path, "scheduled_reminder"))
         assert speech_rows, "到点提醒没有下发语音"
@@ -122,9 +122,9 @@ def test_due_opens_slot_and_confirm_button_closes_it(make_config, run_gateway, t
 
         close_row = _wait_until(lambda: _command_rows(cfg.db_path, "taken_auto_close"))
         assert close_row, "按下确认按钮没有自动关闭对应药仓"
-        assert close_row[0]["payload"] == {"slot": 2, "action": "close", "angle": 0}
+        assert close_row[0]["payload"] == {"slot": 2, "action": "close", "angle": 135}
         cmd3 = _next_command(c)
-        assert cmd3 == {"cmd": "servo", "id": close_row[0]["id"], "slot": 2, "action": "close", "angle": 0}
+        assert cmd3 == {"cmd": "servo", "id": close_row[0]["id"], "slot": 2, "action": "close", "angle": 135}
 
         taken_speech = _wait_until(lambda: _command_rows(cfg.db_path, "taken_confirmed"))
         assert taken_speech, "确认按钮后没有已服用语音"
@@ -196,7 +196,7 @@ def test_confirm_after_missed_grace_closes_the_slot_that_was_left_open(make_conf
             cmd="servo",
             reason="auto_reminder_open",
             medicine_id=999,
-            payload={"slot": 2, "action": "open", "angle": 90},
+            payload={"slot": 2, "action": "open", "angle": 180},
         )
         r = c.post("/api/device/confirm_taken", json={"device_id": "medbox-01", "face_id": 1, "user_id": 1})
         assert r.status_code == 200, r.text
@@ -204,6 +204,6 @@ def test_confirm_after_missed_grace_closes_the_slot_that_was_left_open(make_conf
         rows = _wait_until(lambda: len(_command_rows(cfg.db_path, "taken_auto_close")) >= 2 and _command_rows(cfg.db_path, "taken_auto_close"))
         assert rows, "超过宽限期后按按钮没有关闭仍开着的药仓"
         assert [x["payload"]["slot"] for x in rows] == [1, 2]
-        assert all(x["payload"]["action"] == "close" and x["payload"]["angle"] == 0 for x in rows)
+        assert all(x["payload"]["action"] == "close" and x["payload"]["angle"] == 135 for x in rows)
         speech = _wait_until(lambda: _command_rows(cfg.db_path, "taken_confirmed"))
         assert speech and "左仓、中仓已关闭。" in speech[0]["payload"]["text"]

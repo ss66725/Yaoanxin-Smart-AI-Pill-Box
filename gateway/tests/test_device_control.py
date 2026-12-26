@@ -63,8 +63,8 @@ def test_servo_enqueue_then_claim_returns_slot_action_angle(client):
     assert body["ok"] is True and isinstance(body["command_id"], int)
 
     got = client.get("/api/device/command?device_id=medbox-01").json()
-    # open 默认 90°；舵机命令额外带 slot/action/angle
-    assert got == {"cmd": "servo", "id": body["command_id"], "slot": 2, "action": "open", "angle": 90}
+    # open 默认 180°；舵机命令额外带 slot/action/angle
+    assert got == {"cmd": "servo", "id": body["command_id"], "slot": 2, "action": "open", "angle": 180}
     # 取过一次就 delivered，不会重复下发
     assert client.get("/api/device/command?device_id=medbox-01").json() == {"cmd": "none", "id": None}
 
@@ -74,8 +74,8 @@ def test_servo_close_default_angle_and_explicit_angle_priority(client):
     second = client.post("/api/device/servo", json={"slot": 3, "action": "open", "angle": 45}).json()
     closed = client.get("/api/device/command").json()
     opened = client.get("/api/device/command").json()
-    # close 默认 0°；显式 angle 覆盖 open 的 90° 默认值
-    assert closed == {"cmd": "servo", "id": first["command_id"], "slot": 1, "action": "close", "angle": 0}
+    # close 默认 135°（2026-12-26 用户定）；显式 angle 覆盖 open 的 180° 默认值
+    assert closed == {"cmd": "servo", "id": first["command_id"], "slot": 1, "action": "close", "angle": 135}
     assert opened == {"cmd": "servo", "id": second["command_id"], "slot": 3, "action": "open", "angle": 45}
 
 
@@ -107,12 +107,12 @@ def test_device_command_legacy_open_response_unchanged(make_config, run_gateway,
 
 
 def test_servo_command_with_broken_payload_falls_back_to_close(client):
-    """payload 缺失/损坏时下发“合盖 0°”，避免板子拿到 None 乱转。"""
+    """payload 缺失/损坏时下发“合盖 90°”，避免板子拿到 None 乱转。"""
     cfg = client.gateway_config
     db.add_command(cfg.db_path, device_id=cfg.device_id, cmd="servo", payload=None)
     got = client.get("/api/device/command").json()
     assert got["cmd"] == "servo" and got["slot"] == 1
-    assert got["action"] == "close" and got["angle"] == 0
+    assert got["action"] == "close" and got["angle"] == 135
 
 
 def test_mock_loop_does_not_swallow_servo_command(client):
@@ -151,9 +151,9 @@ def test_servo_state_defaults_partial_upsert_and_get(client):
     default = client.get("/api/device/servo_state").json()
     assert default["ok"] is True
     assert default["items"] == [
-        {"slot": 1, "state": "closed", "angle": 0, "updated_at": None},
-        {"slot": 2, "state": "closed", "angle": 0, "updated_at": None},
-        {"slot": 3, "state": "closed", "angle": 0, "updated_at": None},
+        {"slot": 1, "state": "closed", "angle": 135, "updated_at": None},
+        {"slot": 2, "state": "closed", "angle": 135, "updated_at": None},
+        {"slot": 3, "state": "closed", "angle": 135, "updated_at": None},
     ]
 
     # 部分上报：只动中仓
@@ -161,7 +161,7 @@ def test_servo_state_defaults_partial_upsert_and_get(client):
     assert r.json() == {"ok": True}
     items = {item["slot"]: item for item in client.get("/api/device/servo_state").json()["items"]}
     assert items[2]["state"] == "open" and items[2]["angle"] == 45 and items[2]["updated_at"]
-    assert items[1] == {"slot": 1, "state": "closed", "angle": 0, "updated_at": None}
+    assert items[1] == {"slot": 1, "state": "closed", "angle": 135, "updated_at": None}
     assert items[3]["updated_at"] is None
 
     # 再报一次覆盖同仓；省略 angle 时按状态取默认角度
@@ -170,14 +170,14 @@ def test_servo_state_defaults_partial_upsert_and_get(client):
         "/api/device/servo_state", json={"states": [{"slot": 3, "state": "open", "angle": 120}]}
     ).json() == {"ok": True}
     items = {item["slot"]: item for item in client.get("/api/device/servo_state").json()["items"]}
-    assert items[2]["state"] == "closed" and items[2]["angle"] == 0
+    assert items[2]["state"] == "closed" and items[2]["angle"] == 135
     assert items[3]["state"] == "open" and items[3]["angle"] == 120
 
     # 一次性上报多仓
-    body = {"states": [{"slot": 1, "state": "open", "angle": 90}, {"slot": 2, "state": "open", "angle": 30}]}
+    body = {"states": [{"slot": 1, "state": "open", "angle": 90}, {"slot": 2, "state": "open", "angle": 90}]}
     assert client.post("/api/device/servo_state", json=body).json() == {"ok": True}
     items = {item["slot"]: item for item in client.get("/api/device/servo_state").json()["items"]}
-    assert items[1]["angle"] == 90 and items[2]["angle"] == 30
+    assert items[1]["angle"] == 90 and items[2]["angle"] == 90
 
 
 @pytest.mark.parametrize(
