@@ -4,7 +4,9 @@
 > 一个来自真实家庭照护需求的开源工程原型：**先确认，再开盖；让每一次服药都看得清、记得住、有反馈。**  
 > `v0.2 · 2026-12-24` · 硬件 / 固件 / 网关 / Web / Flutter / AI 全栈
 
-[English overview](README_EN.md) · [架构](docs/ARCHITECTURE.md) · [项目历程](docs/PROJECT_STORY.md) · [硬件](docs/HARDWARE.md) · [API 契约](docs/API_CONTRACT-v0.2.md) · [安全边界](docs/SAFETY_AND_PRIVACY.md)
+[English overview](README_EN.md) · [架构](docs/ARCHITECTURE.md) · [项目历程](docs/PROJECT_STORY.md) · [硬件](docs/HARDWARE.md) · [API 契约](docs/API_CONTRACT-v0.2.md) · [安全边界](docs/SAFETY_AND_PRIVACY.md) · [决赛路演物料](docs/roadshow-20261227-final/)
+
+> **2026-12-27 决赛结果**：本项目在 2026 年未来技术学院硬核产品创新挑战营路演决赛中获 **团队二等奖**。上台用的 PPT（24 页，含内嵌实录）与四人台词本见 [`docs/roadshow-20261227-final/`](docs/roadshow-20261227-final/)。
 
 > **2026-12-26 进展（以 [CHANGELOG](CHANGELOG.md) 与各子目录 README 为准）**：App 已到 v1.4.3+2006，新增药品编辑/仓位与多时间编辑器、系统级后台提醒、设备信息迁移和通知补发；网关可按仓位到点自动开仓、确认后关仓并语音播报，另有漏服、确认抓拍与环境越界语音；固件新增全双工语音与 `remind` 播报。**三仓舵机已实机确认：开盖 135°→180°、关盖 180°→135°（固件 `open=180 close=135`）**，并新增串口直调 `x<仓号> <角度>`；到点自动开仓→确认关仓→语音整链仍待真机联合验收，详见 [今日进展](docs/PROGRESS-2026-12-26.md)。下面“先确认，再开盖”等段落是早期设计基线，最新自动开仓行为以 CHANGELOG 为准。
 
@@ -277,10 +279,10 @@ flutter build apk --release --split-per-abi
 
 | 成员 | 主要职责 |
 |---|---|
-| **谭博文** | 项目负责人：产品定义、统筹分工、网关/接口/软件集成、硬件接线与测试、对外沟通 |
-| **杨子路** | 硬件接线与调试、S3 联调、设备/功能复测 |
-| **闵睿** | 药学信息核对、结构与支架制作、药学/PPT 内容支持 |
-| **李奕萱** | 家庭/用户需求调研、试用观察、PPT 与过程记录、路演表达 |
+| **谭博文** | 项目负责人：产品定义与统筹分工、S3 固件（语音/摄像头/舵机/按键、抓拍确认）、整机联调、网关/接口集成、对外沟通 |
+| **杨子路** | 软件副手：App 与网关（药品编辑、仓位管理、闹钟式时间、定时提醒、漏服自查）、硬件接线与 S3 联调 |
+| **闵睿** | 调研与药学边界：竞品与用户画像调研、识药边界、外观结构（与李奕萱共同负责，尝试 Blender 建模未采用） |
+| **李奕萱** | 外观结构、产品理念与路演：PPT、现场表达、家庭/用户需求调研 |
 
 感谢指导老师、家人对真实需求验证的支持，以及所有开源工具与平台：FastAPI、SQLite、Flutter、ESP-IDF、ESP-WHO、ESP BSP、Arduino 生态、TokenHub 等。第三方组件遵循其各自许可证；详见仓库内各组件 LICENSE 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
